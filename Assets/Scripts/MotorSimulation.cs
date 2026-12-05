@@ -9,6 +9,7 @@ public sealed class MotorSimulation : MonoBehaviour
     enum RunKind { Idle, Training, TrainingFinalDemo, WalkDemo, JumpDemo, Course }
     const int WalkSize = 10, JumpWidth = 8, JumpDepth = 10;
     const float JumpDemoZ = 4.8f;
+    public const float DefaultCourseTimeLimit = 65f, MinCourseTimeLimit = 10f, MaxCourseTimeLimit = 300f;
     const float BgStepBudgetSeconds = .010f;
     const int MaxBgTicksPerFrame = 220;
     const int PreviewSampleTicks = 2;
@@ -39,6 +40,9 @@ public sealed class MotorSimulation : MonoBehaviour
     List<HurdleCrossing> crossings = new List<HurdleCrossing>();
     string detail, sources, transferNote;
     string courseWalkLabel, courseJumpLabel, courseNavLabel;
+    float courseTimeLimit = DefaultCourseTimeLimit;
+
+    public float CourseTimeLimit => courseTimeLimit;
 
     sealed class EpisodeRecording
     {
@@ -325,8 +329,11 @@ public sealed class MotorSimulation : MonoBehaviour
         courseEditor.Load(map);
         view.SetCourseDimensions(map.Width, map.Depth);
         view.CourseTools(courseEditor.Tool, courseEditor.Kind, null);
-        PrepareCourseStage(map, true);
-        stage.Reset(map.Start, Vector2.up);
+        if (Application.isPlaying)
+        {
+            PrepareCourseStage(map, true);
+            stage.Reset(map.Start, Vector2.up);
+        }
         view.MotorStatus(status, "");
     }
 
@@ -351,27 +358,79 @@ public sealed class MotorSimulation : MonoBehaviour
 
     public void SaveCourseMap()
     {
+        if (run != RunKind.Idle) return;
+        view.PromptSaveMap(MapOriginKind.Course, onSaved: msg => view.MotorStatus(msg, ""));
+    }
+
+    public string SuggestCourseMapName() => ModelLibrary.SuggestMapName(MapOriginKind.Course, courseEditor.Map);
+
+    public bool SaveCourseMapNamed(string rawName, bool overwrite, out string message)
+    {
+        if (run != RunKind.Idle)
+        {
+            message = "실행 중에는 코스 맵을 저장할 수 없습니다.";
+            return false;
+        }
         try
         {
-            DataFiles.Save("course-map", MapData.Capture(courseEditor.Map));
-            view.MotorStatus("현재 장애물 달리기 코스 맵을 저장했습니다.", "");
+            ModelLibrary.SaveMapEntry(rawName, MapOriginKind.Course, courseEditor.Map, overwrite, out string finalName);
+            message = $"'{finalName}' 코스 맵을 저장했습니다.";
+            view.MotorStatus(message, "");
+            return true;
         }
-        catch (Exception ex) { view.MotorStatus("코스 맵 저장 실패. " + ex.Message, ""); }
+        catch (InvalidOperationException ex)
+        {
+            message = "코스 맵 저장 실패. " + ex.Message;
+            view.MotorStatus(message, "");
+            return false;
+        }
+        catch
+        {
+            message = "코스 맵을 저장하는 중 오류가 발생했습니다.";
+            view.MotorStatus(message, "");
+            return false;
+        }
     }
 
     public void LoadCourseMap()
     {
         if (run != RunKind.Idle) return;
+        view.OpenMapPicker(forCourse: true);
+    }
+
+    public bool LoadSavedCourseMap(SavedMapEntry entry, out string message)
+    {
+        if (run != RunKind.Idle)
+        {
+            message = "실행 중에는 코스 맵을 불러올 수 없습니다.";
+            return false;
+        }
         try
         {
-            var map = DataFiles.Load<MapData>("course-map").Restore();
-            view.Confirm("저장한 코스 맵으로 교체하시겠습니까? 현재 편집 내용은 바뀝니다.", "불러오기", "취소", () =>
-            {
-                courseMapEditedByUser = true;
-                ReplaceCourseMap(map, "저장한 코스 맵을 불러왔습니다. " + CourseEditAiWarning);
-            });
+            var map = ModelLibrary.LoadSavedMap(entry);
+            int hurdles = 0;
+            foreach (var o in map.Obstacles)
+                if (o.Kind == ObstacleKind.Hurdle) hurdles++;
+
+            courseMapEditedByUser = true;
+            message = hurdles == 0
+                ? $"'{entry.name}' 맵을 불러왔습니다. 허들이 없으므로 필요 시 낮은 허들을 배치해 주세요. " + CourseEditAiWarning
+                : $"'{entry.name}' 코스 맵을 불러왔습니다. " + CourseEditAiWarning;
+            ReplaceCourseMap(map, message);
+            return true;
         }
-        catch (Exception ex) { view.MotorStatus("코스 맵 불러오기 실패. " + ex.Message, ""); }
+        catch (System.IO.InvalidDataException ex)
+        {
+            message = "코스 맵 불러오기 실패. " + ex.Message;
+            view.MotorStatus(message, "");
+            return false;
+        }
+        catch
+        {
+            message = "저장된 코스 맵을 불러오는 중 오류가 발생했습니다.";
+            view.MotorStatus(message, "");
+            return false;
+        }
     }
 
     void UpdateCourseEditor(bool changed, string message)
@@ -640,6 +699,12 @@ public sealed class MotorSimulation : MonoBehaviour
         if (run != RunKind.Idle) return;
         view.HideCourseResultModal();
         view.HideTrainingResultModal();
+        if (!view.TryCourseTimeLimit(out float limitSeconds, out string limitError))
+        {
+            view.MotorStatus(limitError, "");
+            return;
+        }
+        courseTimeLimit = limitSeconds;
         if (!ChoosePolicy(MotorTask.Walk, view.CourseWalkSource, out walk, out string walkName) ||
             !ChoosePolicy(MotorTask.Jump, view.CourseJumpSource, out jump, out string jumpName)) return;
         var map = courseEditor.Map;
@@ -722,7 +787,16 @@ public sealed class MotorSimulation : MonoBehaviour
         view.SetMotorSpeed(1f);
         view.MotorControls(true, false);
         view.SetPanelCollapsed(true);
+        UpdateCourseHud();
         Report("코스 출발 · 걷기 제어");
+    }
+
+    void UpdateCourseHud()
+    {
+        float ratio = Mathf.Clamp01(time / Mathf.Max(1f, courseTimeLimit));
+        Color barColor = ratio >= .85f ? UiKit.Danger : UiKit.Accent;
+        view?.UpdateTrainingHud(true, "최종 장애물 달리기",
+            $"경과 {time:F1}초 / 제한 {courseTimeLimit:F0}초 · 거리 {distance:F1}단위", ratio, barColor);
     }
 
     public readonly struct NavigationMotion
@@ -1263,6 +1337,7 @@ public sealed class MotorSimulation : MonoBehaviour
         {
             renderTimer = 0;
             if (run == RunKind.TrainingFinalDemo) UpdateTrainingProgressUi(true);
+            else if (run == RunKind.Course) UpdateCourseHud();
             Report(detail);
         }
     }
@@ -1611,11 +1686,14 @@ public sealed class MotorSimulation : MonoBehaviour
         bool allHurdlesCleared = crossings.Count == 0 || (jumped && nextCrossingIndex >= crossings.Count);
         bool success = run == RunKind.Course ? allHurdlesCleared && Vector2.Distance(position, target) < .38f :
             jumpTask ? jumped : Vector2.Distance(position, target) < .35f;
-        bool timeout = run == RunKind.Course ? time >= 65f : ticks >= settings.steps;
+        bool timeout = run == RunKind.Course ? time >= courseTimeLimit : ticks >= settings.steps;
         bool jumpFailed = (run == RunKind.Course && jumpStarted >= 0f && !jumped && time - jumpStarted > 2.8f);
         if (stage.Fell || timeout || success || jumpFailed)
         {
-            string result = stage.Fell ? "넘어짐" : success ? "성공" : jumpFailed ? "점프 구간 실패" : "시간 초과";
+            string result = stage.Fell ? "넘어짐"
+                : success ? "성공"
+                : jumpFailed ? "점프 구간 실패"
+                : (run == RunKind.Course ? $"시간 초과 (제한 {courseTimeLimit:F1}초)" : "시간 초과");
             if (run == RunKind.TrainingFinalDemo)
             {
                 string doneLabel = motorEarlyStopped
@@ -1637,10 +1715,11 @@ public sealed class MotorSimulation : MonoBehaviour
         run = RunKind.Idle;
         paused = false;
         view.MotorControls(false, false);
+        if (course) view.UpdateTrainingHud(false, "", "", 0f);
 
         string failDetail = outcome;
         if (course && !success && hadHurdles && nextCrossingIndex == 0 && jumpStarted < 0f && outcome != "넘어짐")
-            failDetail = $"{outcome} (점프 지점 미도달)";
+            failDetail = outcome.Contains("(") ? $"{outcome} · 점프 지점 미도달" : $"{outcome} (점프 지점 미도달)";
 
         string result = course ? $"목적지 도착 {(success ? "성공" : "실패")} · {failDetail}" : "시연 결과 · " + outcome;
         view.MotorStatus(result, Metrics() + (course && !string.IsNullOrEmpty(transferNote) ? "\n" + transferNote : ""));
@@ -1740,7 +1819,8 @@ public sealed class MotorSimulation : MonoBehaviour
                 courseWalkLabel ?? "기본 추천 버전",
                 courseJumpLabel ?? "기본 추천 버전",
                 courseNavLabel ?? "일반 탐색",
-                transferNote));
+                transferNote,
+                courseTimeLimit));
         }
     }
 
@@ -1757,7 +1837,8 @@ public sealed class MotorSimulation : MonoBehaviour
             : "";
         string gaitLabel = (walk != null && (run == RunKind.WalkDemo || run == RunKind.Course || run == RunKind.Training || run == RunKind.TrainingFinalDemo))
             ? $"  ·  {(walk.RunningGait ? "달리기" : "걷기")}" : "";
-        return $"{score}시간 {time:F2}초  ·  이동 거리 {distance:F2}  ·  최고 몸통 {peak:F2}{gaitLabel}\n" +
+        string timeLabel = isCourseMode ? $"시간 {time:F2}/{courseTimeLimit:F0}초" : $"시간 {time:F2}초";
+        return $"{score}{timeLabel}  ·  이동 거리 {distance:F2}  ·  최고 몸통 {peak:F2}{gaitLabel}\n" +
             $"장애물 충돌 {(stage != null ? stage.Collisions : 0)}회  ·  넘어짐 {(stage != null && stage.Fell ? 1 : 0)}회{jumpResult}\n{sources}";
     }
 

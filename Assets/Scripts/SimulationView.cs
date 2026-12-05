@@ -470,13 +470,13 @@ public sealed partial class SimulationView
         return control;
     }
 
-    public void UpdateTrainingHud(bool active, string badge, string detail, float progress)
+    public void UpdateTrainingHud(bool active, string badge, string detail, float progress, Color? barColor = null)
     {
         topHud.gameObject.SetActive(active);
         if (!active) return;
         hudBadge.text = badge;
         hudDetail.text = detail;
-        hudProgressBar.Set(progress, progress >= .999f ? UiKit.Success : UiKit.Accent);
+        hudProgressBar.Set(progress, barColor ?? (progress >= .999f ? UiKit.Success : UiKit.Accent));
     }
 
     public void UpdateNavProgress(int done, int total, int shown, int maxShown, bool active)

@@ -11,6 +11,7 @@ public readonly struct CourseResultSummary
     public readonly bool Success;
     public readonly string FailureReason;
     public readonly float TimeSeconds;
+    public readonly float TimeLimitSeconds;
     public readonly float Distance;
     public readonly int Collisions;
     public readonly string JumpSummary;
@@ -22,11 +23,12 @@ public readonly struct CourseResultSummary
 
     public CourseResultSummary(bool success, string failureReason, float timeSeconds, float distance,
         int collisions, string jumpSummary, string characterName, string walkLabel, string jumpLabel,
-        string navLabel, string extraNote = "")
+        string navLabel, string extraNote = "", float timeLimitSeconds = MotorSimulation.DefaultCourseTimeLimit)
     {
         Success = success;
         FailureReason = failureReason;
         TimeSeconds = timeSeconds;
+        TimeLimitSeconds = timeLimitSeconds;
         Distance = distance;
         Collisions = collisions;
         JumpSummary = jumpSummary;
@@ -437,6 +439,10 @@ public sealed partial class SimulationView
 
         Label(cNavBlock, "일반 탐색은 가시성 그래프 최단 경로를, 추천 AI는 선택한 강화학습 모델의 경로를 즉시 생성해 허들 구간과 연결합니다.", 12, 0, muted);
 
+        var cTimeBlock = SectionBlock(motorCourse, "주행 제한 시간");
+        Field(cTimeBlock, "courseTimeLimit", "제한 시간 (초)", "65",
+            "최종 장애물 달리기 최대 허용 시간(초)입니다. 맵 크기를 크게 만들면 제한 시간을 넉넉히 늘리고, 타임어택 테스트 시 줄일 수 있습니다. (10~300초, 기본 65초)");
+
         var cQuickPresetBlock = SectionBlock(motorCourse, "추천 코스 프리셋");
         var quickRow = Row(cQuickPresetBlock, 6);
         MakeButton(quickRow, "추천 코스 1 (기본)", () => motor.LoadRecommendedCourse(0));
@@ -690,7 +696,7 @@ public sealed partial class SimulationView
 
         string extra = string.IsNullOrEmpty(summary.ExtraNote) ? "" : $"\n참고: {summary.ExtraNote}";
         courseResStats.text =
-            $"{(summary.Success ? "완주 시간" : "진행 시간")}: {summary.TimeSeconds:F2}초    |    이동 거리: {summary.Distance:F2}단위\n" +
+            $"{(summary.Success ? "완주 시간" : "진행 시간")}: {summary.TimeSeconds:F2}초 / 제한 {summary.TimeLimitSeconds:F1}초    |    이동 거리: {summary.Distance:F2}단위\n" +
             $"장애물 충돌: {summary.Collisions}회    |    허들 점프: {summary.JumpSummary}\n" +
             $"캐릭터 모델: {summary.CharacterName}\n" +
             $"걷기: {summary.WalkLabel}    |    점프: {summary.JumpLabel}\n" +
@@ -1404,6 +1410,27 @@ public sealed partial class SimulationView
         MotorEarlyStopping = enabled;
         if (motorEarlyStopOptions != null) Paint(motorEarlyStopOptions, enabled ? 0 : 1);
     }
+
+    public bool TryCourseTimeLimit(out float seconds, out string error)
+    {
+        string raw = inputs.TryGetValue("courseTimeLimit", out var field) ? field.text?.Trim() : "";
+        if (!float.TryParse(raw, NumberStyles.Float, Format, out seconds) || !DataFiles.Finite(seconds))
+        {
+            seconds = MotorSimulation.DefaultCourseTimeLimit;
+            error = $"제한 시간(초)은 {MotorSimulation.MinCourseTimeLimit:0}~{MotorSimulation.MaxCourseTimeLimit:0} 사이의 숫자로 입력하세요.";
+            return false;
+        }
+        if (seconds < MotorSimulation.MinCourseTimeLimit || seconds > MotorSimulation.MaxCourseTimeLimit)
+        {
+            error = $"제한 시간(초)은 {MotorSimulation.MinCourseTimeLimit:0}~{MotorSimulation.MaxCourseTimeLimit:0}초 범위로 입력하세요. (현재 입력: {seconds:G6}초)";
+            return false;
+        }
+        error = "";
+        return true;
+    }
+
+    public void SetCourseTimeLimit(float seconds) =>
+        Set("courseTimeLimit", Mathf.Clamp(seconds, MotorSimulation.MinCourseTimeLimit, MotorSimulation.MaxCourseTimeLimit));
 
     public bool TryReadMotorEpisodes(out int episodes)
     {

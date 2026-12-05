@@ -53,6 +53,7 @@ public static class CoreUnitTests
             ("ModelLibrary_MultiModelAndLeaderboardTop5", TestModelLibraryAndLeaderboard),
             ("ModelLibrary_PerCharacterLeaderboardTop5", TestPerCharacterLeaderboard),
             ("ModelLibrary_IndividualCategoryReset", TestIndividualCategoryReset),
+            ("ModelLibrary_NamedMapsAndReset", TestNamedMapsAndReset),
         };
 
         passed = 0;
@@ -875,6 +876,92 @@ public static class CoreUnitTests
             // 7) 디스크 재조회(앱 재시작 시뮬레이션) 후에도 5개 카테고리 모두 0건 유지
             foreach (ResetDataCategory cat in Enum.GetValues(typeof(ResetDataCategory)))
                 Assert(ModelLibrary.CountSavedData(cat) == 0, $"After restart reload, {cat} must remain 0.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestNamedMapsAndReset()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_MapTestBackup_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            var navMap = RunningCourse.MapWithoutHurdles(RunningCourse.CreateMap(0));
+            var courseMap = RunningCourse.CreateMap(1);
+
+            // 1. 레거시 단일 파일(map.json / course-map.json) 하위 호환 목록 표시 확인
+            DataFiles.Save("map", MapData.Capture(navMap));
+            DataFiles.Save("course-map", MapData.Capture(courseMap));
+            var legacyList = ModelLibrary.ListSavedMaps();
+            Assert(legacyList.Count == 2 && legacyList.TrueForAll(e => e.isLegacy),
+                $"Legacy maps must appear in list (expected 2, got {legacyList.Count}).");
+            Assert(ModelLibrary.LoadSavedMap(legacyList[0]).MapKey() == navMap.MapKey() ||
+                   ModelLibrary.LoadSavedMap(legacyList[1]).MapKey() == navMap.MapKey(),
+                "Legacy nav map restore failed.");
+
+            // 2. 이름 기반 다중 저장 + 중복 자동 번호 + 덮어쓰기 + 출처/장애물/허들 메타데이터 검증
+            var eNav1 = ModelLibrary.SaveMapEntry("내_길찾기맵", MapOriginKind.Navigation, navMap, overwrite: true, out string n1);
+            Assert(n1 == "내_길찾기맵" && eNav1.SourceTag == "[길찾기]" && eNav1.hurdleCount == 0 && eNav1.width == navMap.Width && eNav1.depth == navMap.Depth,
+                "Saved nav map metadata mismatch.");
+
+            var eNav2 = ModelLibrary.SaveMapEntry("내_길찾기맵", MapOriginKind.Navigation, ContinuousMap.ExampleMaze(), overwrite: false, out string n2);
+            Assert(n2 != "내_길찾기맵" && n2.StartsWith("내_길찾기맵"), "Duplicate map auto-numbering failed: " + n2);
+
+            var eCourse = ModelLibrary.SaveMapEntry("갈림길_허들코스", MapOriginKind.Course, courseMap, overwrite: true, out string nc);
+            Assert(nc == "갈림길_허들코스" && eCourse.SourceTag == "[코스]" && eCourse.hurdleCount >= 1 && eCourse.obstacleCount == courseMap.Obstacles.Count,
+                "Saved course map metadata mismatch.");
+
+            var list = ModelLibrary.ListSavedMaps();
+            Assert(list.Count == 3 && ModelLibrary.CountSavedData(ResetDataCategory.Maps) == 3,
+                $"Expected 3 saved maps, got list={list.Count}, count={ModelLibrary.CountSavedData(ResetDataCategory.Maps)}.");
+
+            var restoredCourse = ModelLibrary.LoadSavedMap(eCourse);
+            Assert(restoredCourse.MapKey() == courseMap.MapKey(), "Restored course map key mismatch.");
+
+            // 길찾기용 허들 제외 변환 검증
+            var strippedForNav = RunningCourse.MapWithoutHurdles(restoredCourse);
+            foreach (var obs in strippedForNav.Obstacles)
+                Assert(obs.Kind != ObstacleKind.Hurdle, "MapWithoutHurdles must remove all hurdles for navigation.");
+
+            // 3. 단건 삭제 즉시 반영
+            Assert(ModelLibrary.DeleteSavedMapEntry(eNav2), "DeleteSavedMapEntry failed.");
+            Assert(ModelLibrary.ListSavedMaps().Count == 2 && !ModelLibrary.MapNameExists(n2),
+                "Deleted map must disappear immediately.");
+
+            // 4. 타 카테고리(걷기 모델)와 공존 상태에서 Maps 개별 초기화 -> 맵만 삭제되고 걷기 유지
+            var walkM = new MotorModel
+            {
+                version = 3, task = MotorTask.Walk, character = CharacterKind.Technyong,
+                rig = MotorRig.LayoutFor(CharacterKind.Technyong),
+                environment = MotorModel.EnvironmentFor(MotorTask.Walk, CharacterKind.Technyong),
+                completedPairs = 4, observations = MotorPolicy.Features, actions = MotorPolicy.Outputs,
+                weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Walk, CharacterKind.Technyong)
+            };
+            ModelLibrary.SaveMotorModel("KeepWalkDuringMapReset", MotorTask.Walk, CharacterKind.Technyong, walkM, true, out _);
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Walk) == 1, "Walk seed count mismatch.");
+
+            int cleared = ModelLibrary.ClearCategory(ResetDataCategory.Maps);
+            Assert(cleared == 2, $"ClearCategory(Maps) expected 2, got {cleared}.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Maps) == 0 && ModelLibrary.ListSavedMaps().Count == 0,
+                "Maps must be completely empty after ClearCategory(Maps).");
+            Assert(!DataFiles.Exists("map") && !DataFiles.Exists("course-map"),
+                "Legacy map.json and course-map.json must be removed on map reset.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Walk) == 1,
+                "Clearing Maps must not affect Walk saved data.");
         }
         finally
         {

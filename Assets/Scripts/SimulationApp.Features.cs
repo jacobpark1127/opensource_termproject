@@ -82,6 +82,12 @@ public sealed partial class SimulationApp
                     ? $"길찾기 저장 데이터 {removed}개를 초기화했습니다."
                     : "초기화할 길찾기 저장 데이터가 없습니다.";
                 break;
+            case ResetDataCategory.Maps:
+                removed = ModelLibrary.ClearMapsCategory();
+                statusMessage = removed > 0
+                    ? $"저장된 맵 {removed}개를 모두 초기화했습니다."
+                    : "초기화할 저장된 맵이 없습니다.";
+                break;
             default:
                 removed = 0;
                 statusMessage = "알 수 없는 초기화 항목입니다.";
@@ -182,23 +188,72 @@ public sealed partial class SimulationApp
     public void SaveMap()
     {
         if (!AppliedDimensions()) return;
+        view.PromptSaveMap(MapOriginKind.Navigation, onSaved: msg => view.SettingsStatus(msg));
+    }
+
+    public string SuggestNavigationMapName() => ModelLibrary.SuggestMapName(MapOriginKind.Navigation, Map);
+
+    public bool SaveNavigationMapNamed(string rawName, bool overwrite, out string message)
+    {
+        if (!AppliedDimensions())
+        {
+            message = "먼저 적용된 맵 크기를 확인하세요.";
+            return false;
+        }
         try
         {
-            DataFiles.Save("map", MapData.Capture(Map));
-            view.SettingsStatus("현재 맵과 장애물 배치를 저장했습니다.");
+            ModelLibrary.SaveMapEntry(rawName, MapOriginKind.Navigation, Map, overwrite, out string finalName);
+            message = $"'{finalName}' 맵을 저장했습니다.";
+            view.SettingsStatus(message);
+            return true;
         }
-        catch (Exception ex) { view.SettingsStatus("맵 저장 실패. " + ex.Message); }
+        catch (InvalidOperationException ex)
+        {
+            message = "맵 저장 실패. " + ex.Message;
+            view.SettingsStatus(message);
+            return false;
+        }
+        catch
+        {
+            message = "맵을 저장하는 중 오류가 발생했습니다.";
+            view.SettingsStatus(message);
+            return false;
+        }
     }
 
     public void LoadMap()
     {
+        view.OpenMapPicker(forCourse: false);
+    }
+
+    public bool LoadSavedNavigationMap(SavedMapEntry entry, out string message)
+    {
         try
         {
-            var map = DataFiles.Load<MapData>("map").Restore();
-            view.Confirm("저장한 맵으로 교체하시겠습니까? 현재 편집 내용은 바뀝니다.", "불러오기", "취소",
-                () => ReplaceMap(map, "저장한 맵을 불러왔습니다."));
+            var loadedMap = ModelLibrary.LoadSavedMap(entry);
+            bool hasHurdles = false;
+            foreach (var o in loadedMap.Obstacles)
+                if (o.Kind == ObstacleKind.Hurdle) { hasHurdles = true; break; }
+
+            var navMap = hasHurdles ? RunningCourse.MapWithoutHurdles(loadedMap) : loadedMap;
+            message = hasHurdles
+                ? $"'{entry.name}' 맵을 불러왔습니다. (코스 허들은 길찾기용으로 자동 제외됨)"
+                : $"'{entry.name}' 맵을 불러왔습니다.";
+            ReplaceMap(navMap, message);
+            return true;
         }
-        catch (Exception ex) { view.SettingsStatus("맵 불러오기 실패. " + ex.Message); }
+        catch (InvalidDataException ex)
+        {
+            message = "맵 불러오기 실패. " + ex.Message;
+            view.SettingsStatus(message);
+            return false;
+        }
+        catch
+        {
+            message = "저장된 맵을 불러오는 중 오류가 발생했습니다.";
+            view.SettingsStatus(message);
+            return false;
+        }
     }
 
     public void SaveNavigationSettings()

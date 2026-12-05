@@ -11,18 +11,18 @@ public sealed partial class SimulationView
     InputField nameModalInput;
     Func<string, bool> nameModalSubmit;
 
-    // 다중 모델 선택 · 삭제 목록 모달
+    // 다중 모델 · 맵 선택 · 삭제 목록 모달
     RectTransform modelListModal, modelListContent;
-    Text modelListTitle, modelListStatus;
+    Text modelListTitle, modelListSubtitle, modelListStatus;
     Button modelListResetBtn;
     ResetDataCategory modelListResetCategory;
     Action modelListRefresh;
 
-    // 항목별 저장 데이터 초기화 모달
+    // 항목별 저장 데이터 초기화 모달 (6개 항목)
     RectTransform dataResetModal;
     Text dataResetStatus;
-    readonly Text[] dataResetCountLabels = new Text[5];
-    readonly Button[] dataResetButtons = new Button[5];
+    readonly Text[] dataResetCountLabels = new Text[6];
+    readonly Button[] dataResetButtons = new Button[6];
 
     // 우측 상단 트로피 버튼 & 비차단(Non-blocking) 플로팅 리더보드 창
     Button trophyButton;
@@ -321,7 +321,53 @@ public sealed partial class SimulationView
             });
     }
 
-    // ==================== 2. 다중 모델 목록 선택 · 삭제 모달 ====================
+    public void PromptSaveMap(MapOriginKind origin, Action<string> onSaved = null)
+    {
+        string suggestion = origin == MapOriginKind.Course
+            ? motor.SuggestCourseMapName()
+            : app.SuggestNavigationMapName();
+        string title = origin == MapOriginKind.Course ? "코스 맵 저장" : "길찾기 맵 저장";
+        OpenNameInputModal(
+            title,
+            "현재 편집 중인 맵과 장애물 배치를 이름으로 저장합니다. 여러 맵을 보관하고 목록에서 불러올 수 있습니다.",
+            suggestion,
+            "저장",
+            raw =>
+            {
+                string clean = ModelLibrary.SanitizeName(raw);
+                if (string.IsNullOrEmpty(clean))
+                {
+                    SetNameModalError("유효한 맵 이름을 입력하세요. (특수문자 제외)");
+                    return false;
+                }
+                Func<bool, string> runSave = overwrite =>
+                {
+                    bool saved = origin == MapOriginKind.Course
+                        ? motor.SaveCourseMapNamed(clean, overwrite, out string m)
+                        : app.SaveNavigationMapNamed(clean, overwrite, out m);
+                    if (saved) onSaved?.Invoke(m);
+                    return saved ? null : m;
+                };
+                if (ModelLibrary.MapNameExists(clean))
+                {
+                    nameInputModal.gameObject.SetActive(false);
+                    ConfirmThree(
+                        $"'{clean}' 이름의 맵이 이미 있습니다.\n덮어쓰시겠습니까?",
+                        "덮어쓰기",
+                        "새 이름으로 저장 (자동 번호)",
+                        "취소",
+                        onPrimary: () => runSave(true),
+                        onSecondary: () => runSave(false));
+                    return true;
+                }
+                string err = runSave(false);
+                if (err == null) return true;
+                SetNameModalError(err);
+                return false;
+            });
+    }
+
+    // ==================== 2. 다중 모델 · 맵 목록 선택 · 삭제 모달 ====================
 
     void BuildModelListModal(RectTransform root)
     {
@@ -330,7 +376,7 @@ public sealed partial class SimulationView
         var card = CenteredCard(modelListModal, "Model list card", 520, 10, 24, out _);
 
         modelListTitle = Label(card, "통합 저장 목록", 21, 28, ink, TextAnchor.MiddleCenter, bold: true);
-        Label(card, "학습 모델 · 수동 설정 · 리더보드 항목을 선택해 설정과 모델을 함께 불러옵니다.", 12, 18, muted, TextAnchor.MiddleCenter);
+        modelListSubtitle = Label(card, "학습 모델 · 수동 설정 · 리더보드 항목을 선택해 설정과 모델을 함께 불러옵니다.", 12, 18, muted, TextAnchor.MiddleCenter);
         UiKit.AddDivider(card);
 
         var listBox = RoundedBox(card, "ModelListBox", UiKit.CardInset);
@@ -369,6 +415,9 @@ public sealed partial class SimulationView
         modelListTitle.text = forCourse
             ? $"{charName} · 최종 코스용 {taskName} 모델"
             : $"{charName} · {taskName} 통합 저장 목록";
+        if (modelListSubtitle != null)
+            modelListSubtitle.text = "학습 모델 · 수동 설정 · 리더보드 항목을 선택해 설정과 모델을 함께 불러옵니다.";
+        if (modelListResetBtn != null) Caption(modelListResetBtn, "목록 전체 초기화");
         modelListStatus.text = "";
 
         modelListRefresh = () =>
@@ -436,6 +485,9 @@ public sealed partial class SimulationView
         tooltip?.Hide();
         modelListResetCategory = ResetDataCategory.Navigation;
         modelListTitle.text = forCourse ? "최종 코스용 길찾기 AI 모델 선택" : "길찾기 통합 저장 목록";
+        if (modelListSubtitle != null)
+            modelListSubtitle.text = "학습 모델 · 수동 설정 · 리더보드 항목을 선택해 설정과 모델을 함께 불러옵니다.";
+        if (modelListResetBtn != null) Caption(modelListResetBtn, "목록 전체 초기화");
         modelListStatus.text = "";
 
         modelListRefresh = () =>
@@ -547,6 +599,133 @@ public sealed partial class SimulationView
                 string sub = string.IsNullOrEmpty(captured.savedAt)
                     ? captured.summary
                     : $"{captured.summary}  ·  {captured.savedAt}";
+                Label(selectRect, sub, 11, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.2f);
+
+                var delBtn = MakeButton(row, "삭제", () => onDelete(captured), false, 38, fontSizeOverride: 12);
+                UiKit.StyleButton(delBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
+                var delLe = delBtn.GetComponent<LayoutElement>();
+                delLe.minWidth = delLe.preferredWidth = 56f;
+                delLe.flexibleWidth = 0f;
+            }
+        }
+
+        RebuildLayout(modelListContent);
+        var sr = modelListContent.GetComponentInParent<ScrollRect>();
+        if (sr != null)
+        {
+            sr.StopMovement();
+            sr.content.anchoredPosition = Vector2.zero;
+        }
+    }
+
+    public void OpenMapPicker(bool forCourse)
+    {
+        tooltip?.Hide();
+        modelListResetCategory = ResetDataCategory.Maps;
+        modelListTitle.text = forCourse ? "저장된 맵 목록 (최종 코스)" : "저장된 맵 목록 (길찾기)";
+        if (modelListSubtitle != null)
+            modelListSubtitle.text = "저장된 맵을 클릭하면 현재 편집 중인 맵으로 불러옵니다. ([길찾기] · [코스] 통합 목록)";
+        if (modelListResetBtn != null) Caption(modelListResetBtn, "맵 목록 전체 초기화");
+        modelListStatus.text = "";
+
+        modelListRefresh = () =>
+        {
+            var entries = ModelLibrary.ListSavedMaps();
+            if (modelListResetBtn != null)
+                modelListResetBtn.interactable = ModelLibrary.CountSavedData(ResetDataCategory.Maps) > 0;
+            PopulateMapList(entries,
+                onSelect: entry =>
+                {
+                    Confirm(
+                        $"'{entry.name}' 맵을 불러오시겠습니까?\n현재 편집 중인 맵은 선택한 맵으로 교체됩니다.",
+                        "불러오기",
+                        "취소",
+                        () =>
+                        {
+                            bool ok = forCourse
+                                ? motor.LoadSavedCourseMap(entry, out string msg)
+                                : app.LoadSavedNavigationMap(entry, out msg);
+                            if (ok)
+                            {
+                                modelListModal.gameObject.SetActive(false);
+                            }
+                            else
+                            {
+                                modelListStatus.text = msg;
+                                modelListStatus.color = new Color(.96f, .64f, .62f);
+                            }
+                        });
+                },
+                onDelete: entry =>
+                {
+                    ModelLibrary.DeleteSavedMapEntry(entry);
+                    modelListStatus.text = $"'{entry.name}' 맵을 삭제했습니다.";
+                    modelListStatus.color = muted;
+                    RefreshDataResetModal();
+                    modelListRefresh?.Invoke();
+                });
+        };
+
+        modelListRefresh();
+        SyncLayerOrder();
+        OpenCard(modelListModal);
+    }
+
+    void PopulateMapList(List<SavedMapEntry> entries, Action<SavedMapEntry> onSelect, Action<SavedMapEntry> onDelete)
+    {
+        for (int i = modelListContent.childCount - 1; i >= 0; i--)
+        {
+            var child = modelListContent.GetChild(i).gameObject;
+            child.SetActive(false);
+            child.transform.SetParent(null, false);
+            if (Application.isPlaying) UnityEngine.Object.Destroy(child);
+            else UnityEngine.Object.DestroyImmediate(child);
+        }
+
+        if (entries == null || entries.Count == 0)
+        {
+            Label(modelListContent, "저장된 맵이 아직 없습니다.\n맵 편집에서 '맵 저장' 또는 '코스 맵 저장'으로 이름을 지정해 저장해 보세요.",
+                13, 0, muted, TextAnchor.MiddleCenter, lineSpacing: 1.35f);
+        }
+        else
+        {
+            foreach (var entry in entries)
+            {
+                var captured = entry;
+                var row = Rect(modelListContent, "MapRow_" + captured.name);
+                var hlg = row.gameObject.AddComponent<HorizontalLayoutGroup>();
+                hlg.spacing = 6;
+                hlg.childControlWidth = hlg.childControlHeight = true;
+                hlg.childForceExpandWidth = false;
+                hlg.childForceExpandHeight = false;
+                hlg.childAlignment = TextAnchor.MiddleLeft;
+                var rowLe = row.gameObject.AddComponent<LayoutElement>();
+                rowLe.minHeight = 52f;
+                rowLe.flexibleHeight = 0f;
+
+                var selectRect = RoundedBox(row, "SelectMap_" + captured.name, Color.white);
+                UiKit.AddBorder(selectRect, UiKit.CardBorder);
+                selectRect.gameObject.AddComponent<RectMask2D>();
+                var selLe = selectRect.gameObject.AddComponent<LayoutElement>();
+                selLe.minHeight = 52f;
+                selLe.flexibleWidth = 1f;
+                var selBtn = selectRect.gameObject.AddComponent<Button>();
+                selBtn.targetGraphic = selectRect.GetComponent<Image>();
+                UiKit.StyleButton(selBtn, false);
+                selBtn.onClick.AddListener(() => onSelect(captured));
+
+                var tv = selectRect.gameObject.AddComponent<VerticalLayoutGroup>();
+                tv.padding = new RectOffset(10, 10, 7, 7);
+                tv.spacing = 3;
+                tv.childControlWidth = tv.childControlHeight = true;
+                tv.childForceExpandWidth = true;
+                tv.childForceExpandHeight = false;
+                tv.childAlignment = TextAnchor.MiddleLeft;
+                Label(selectRect, $"{captured.SourceTag}  {captured.name}", 13, 0, ink, TextAnchor.UpperLeft, bold: true, lineSpacing: 1.2f);
+                string meta = $"{captured.width}×{captured.depth} · 장애물 {captured.obstacleCount}개 · 허들 {captured.hurdleCount}개";
+                string sub = string.IsNullOrEmpty(captured.savedAt)
+                    ? (captured.isLegacy ? $"{meta} · 기존 저장" : meta)
+                    : $"{meta} · {captured.savedAt}";
                 Label(selectRect, sub, 11, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.2f);
 
                 var delBtn = MakeButton(row, "삭제", () => onDelete(captured), false, 38, fontSizeOverride: 12);
@@ -784,7 +963,8 @@ public sealed partial class SimulationView
         "리더보드 (사람)",
         "걷기 저장 데이터",
         "점프 저장 데이터",
-        "길찾기 저장 데이터"
+        "길찾기 저장 데이터",
+        "저장된 맵"
     };
 
     static string ResetConfirmPrompt(ResetDataCategory category)
@@ -801,6 +981,8 @@ public sealed partial class SimulationView
                 return "점프 저장 데이터(학습 모델·설정)를 모두 삭제할까요?\n리더보드 기록은 유지되며, 삭제된 데이터는 복구할 수 없습니다.";
             case ResetDataCategory.Navigation:
                 return "길찾기 저장 데이터(AI 모델·설정)를 모두 삭제할까요?\n리더보드 기록은 유지되며, 삭제된 데이터는 복구할 수 없습니다.";
+            case ResetDataCategory.Maps:
+                return "저장된 맵(길찾기·코스 맵 전체)을 모두 삭제할까요?\n삭제된 데이터는 복구할 수 없습니다.";
             default:
                 return "선택한 저장 데이터를 초기화할까요?\n삭제된 데이터는 복구할 수 없습니다.";
         }
@@ -810,32 +992,32 @@ public sealed partial class SimulationView
     {
         dataResetModal = Box(root, "Data reset overlay", new Color(.03f, .035f, .045f, .78f));
         Fill(dataResetModal);
-        var card = CenteredCard(dataResetModal, "Data reset card", 520, 10, 24, out _);
+        var card = CenteredCard(dataResetModal, "Data reset card", 520, 7, 20, out _);
 
-        Label(card, "저장 데이터 초기화", 21, 28, ink, TextAnchor.MiddleCenter, bold: true);
+        Label(card, "저장 데이터 초기화", 20, 26, ink, TextAnchor.MiddleCenter, bold: true);
         Label(card, "초기화할 항목을 선택하세요. 선택한 항목만 삭제되며 다른 데이터는 유지됩니다.",
-            12, 0, muted, TextAnchor.MiddleCenter, lineSpacing: 1.25f);
+            12, 0, muted, TextAnchor.MiddleCenter, lineSpacing: 1.22f);
         UiKit.AddDivider(card);
 
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < ResetCategoryTitles.Length; i++)
         {
             var cat = (ResetDataCategory)i;
             var row = RoundedBox(card, $"ResetRow_{cat}", UiKit.CardBg);
             UiKit.AddBorder(row, UiKit.CardBorder);
             var hlg = row.gameObject.AddComponent<HorizontalLayoutGroup>();
-            hlg.padding = new RectOffset(12, 10, 8, 8);
+            hlg.padding = new RectOffset(12, 10, 6, 6);
             hlg.spacing = 10;
             hlg.childControlWidth = hlg.childControlHeight = true;
             hlg.childForceExpandWidth = false;
             hlg.childForceExpandHeight = false;
             hlg.childAlignment = TextAnchor.MiddleLeft;
             var rowLe = row.gameObject.AddComponent<LayoutElement>();
-            rowLe.minHeight = rowLe.preferredHeight = 52f;
+            rowLe.minHeight = rowLe.preferredHeight = 46f;
             rowLe.flexibleHeight = 0f;
 
             var infoCol = Rect(row, "InfoCol");
             var infoVlg = infoCol.gameObject.AddComponent<VerticalLayoutGroup>();
-            infoVlg.spacing = 2;
+            infoVlg.spacing = 1;
             infoVlg.childControlWidth = true;
             infoVlg.childControlHeight = true;
             infoVlg.childForceExpandWidth = true;
@@ -843,8 +1025,8 @@ public sealed partial class SimulationView
             var infoLe = infoCol.gameObject.AddComponent<LayoutElement>();
             infoLe.flexibleWidth = 1f;
 
-            Label(infoCol, ResetCategoryTitles[i], 13, 18, ink, TextAnchor.MiddleLeft, bold: true);
-            dataResetCountLabels[i] = Label(infoCol, "비어 있음", 11, 16, muted, TextAnchor.MiddleLeft);
+            Label(infoCol, ResetCategoryTitles[i], 13, 17, ink, TextAnchor.MiddleLeft, bold: true);
+            dataResetCountLabels[i] = Label(infoCol, "비어 있음", 11, 15, muted, TextAnchor.MiddleLeft);
 
             var resetBtn = MakeButton(row, "초기화", () =>
             {
@@ -857,7 +1039,7 @@ public sealed partial class SimulationView
                     }
                     RefreshDataResetModal();
                 });
-            }, false, 32, fontSizeOverride: 12);
+            }, false, 30, fontSizeOverride: 12);
             UiKit.StyleButton(resetBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
             var btnLe = resetBtn.GetComponent<LayoutElement>();
             btnLe.minWidth = btnLe.preferredWidth = 68f;
@@ -866,7 +1048,7 @@ public sealed partial class SimulationView
         }
 
         dataResetStatus = Label(card, "", 12, 0, muted, TextAnchor.MiddleCenter);
-        MakeButton(card, "닫기", () => dataResetModal.gameObject.SetActive(false), false, 38);
+        MakeButton(card, "닫기", () => dataResetModal.gameObject.SetActive(false), false, 36);
 
         dataResetModal.gameObject.SetActive(false);
     }
@@ -888,7 +1070,7 @@ public sealed partial class SimulationView
     public void RefreshDataResetModal()
     {
         if (dataResetModal == null) return;
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < ResetCategoryTitles.Length; i++)
         {
             int count = ModelLibrary.CountSavedData((ResetDataCategory)i);
             if (dataResetCountLabels[i] != null)

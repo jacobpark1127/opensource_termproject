@@ -8,7 +8,32 @@ using UnityEngine;
 
 public enum ModelCategory { Walk, Jump, Navigation }
 public enum SavedEntryKind { TrainedModel, SettingsPreset, Leaderboard }
-public enum ResetDataCategory { LeaderboardTechnyong, LeaderboardHuman, Walk, Jump, Navigation }
+public enum MapOriginKind { Navigation, Course }
+public enum ResetDataCategory { LeaderboardTechnyong, LeaderboardHuman, Walk, Jump, Navigation, Maps }
+
+[Serializable]
+public sealed class SavedMapEntry
+{
+    public string id;
+    public string name;
+    public MapOriginKind origin;
+    public int width;
+    public int depth;
+    public int obstacleCount;
+    public int hurdleCount;
+    public string fileName;
+    public string savedAt;
+    public bool isLegacy;
+
+    public string SourceTag => origin == MapOriginKind.Course ? "[코스]" : "[길찾기]";
+}
+
+[Serializable]
+sealed class SavedMapIndex
+{
+    public int version = 1;
+    public List<SavedMapEntry> entries = new List<SavedMapEntry>();
+}
 
 [Serializable]
 public sealed class SavedModelEntry
@@ -100,6 +125,7 @@ public static class ModelLibrary
 {
     public const int MaxLeaderboardEntries = 5;
     const string IndexFile = "model-library";
+    const string MapIndexFile = "map-library";
     const string LeaderboardFileName = "course-leaderboard";
 
     static string CharacterName(CharacterKind ch) => ch == CharacterKind.Human ? "사람" : "테크뇽";
@@ -1044,6 +1070,8 @@ public static class ModelLibrary
                 return CountMotorCategoryData(MotorTask.Jump);
             case ResetDataCategory.Navigation:
                 return CountNavigationCategoryData();
+            case ResetDataCategory.Maps:
+                return CountSavedMapsData();
             default:
                 return 0;
         }
@@ -1184,6 +1212,240 @@ public static class ModelLibrary
         return removed;
     }
 
+    // ==================== 이름 기반 다중 맵 저장 · 목록 · 불러오기 · 삭제 · 초기화 ====================
+
+    static SavedMapIndex LoadMapIndex()
+    {
+        try
+        {
+            var idx = LoadRelative<SavedMapIndex>(MapIndexFile);
+            if (idx != null && idx.entries != null) return idx;
+        }
+        catch { }
+        return new SavedMapIndex();
+    }
+
+    static void SaveMapIndex(SavedMapIndex idx) => SaveRelative(MapIndexFile, idx);
+
+    static string LegacyMapFileName(MapOriginKind origin) => origin == MapOriginKind.Course ? "course-map" : "map";
+
+    public static string SuggestMapName(MapOriginKind origin, ContinuousMap map)
+    {
+        string originTag = origin == MapOriginKind.Course ? "코스" : "길찾기";
+        string mapTag = DescribeCourseName(map, shortTag: true);
+        string prefix = $"{originTag}_{mapTag}";
+        var existing = new HashSet<string>(ListSavedMaps().Select(e => e.name), StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i <= 999; i++)
+        {
+            string candidate = $"{prefix}_{i:00}";
+            if (!existing.Contains(candidate)) return candidate;
+        }
+        return $"{prefix}_{DateTime.Now:HHmmss}";
+    }
+
+    public static bool MapNameExists(string rawName)
+    {
+        string name = SanitizeName(rawName);
+        if (string.IsNullOrEmpty(name)) return false;
+        var idx = LoadMapIndex();
+        return idx.entries.Any(e => e != null && string.Equals(e.name, name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public static SavedMapEntry SaveMapEntry(string rawName, MapOriginKind origin, ContinuousMap map,
+        bool overwrite, out string finalName)
+    {
+        if (map == null) throw new InvalidOperationException("저장할 맵 데이터가 없습니다.");
+        string name = SanitizeName(rawName);
+        if (string.IsNullOrEmpty(name)) throw new InvalidOperationException("저장할 맵 이름을 입력하세요.");
+
+        var idx = LoadMapIndex();
+        var dup = idx.entries.FirstOrDefault(e => e != null && string.Equals(e.name, name, StringComparison.OrdinalIgnoreCase));
+        if (dup != null && !overwrite)
+        {
+            name = MakeUniqueName(name, idx.entries.Where(e => e != null).Select(e => e.name));
+            dup = null;
+        }
+
+        int hurdles = 0;
+        foreach (var o in map.Obstacles)
+            if (o.Kind == ObstacleKind.Hurdle) hurdles++;
+
+        string id = dup != null ? dup.id : $"map_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N").Substring(0, 6)}";
+        string fileName = dup != null ? dup.fileName : Path.Combine("maps", id);
+        string now = DateTime.Now.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
+
+        var data = MapData.Capture(map);
+        SaveRelative(fileName, data);
+        // 기존 단일 파일(map.json / course-map.json) 하위 호환 유지
+        DataFiles.Save(LegacyMapFileName(origin), data);
+
+        if (dup != null)
+        {
+            dup.origin = origin;
+            dup.width = map.Width;
+            dup.depth = map.Depth;
+            dup.obstacleCount = map.Obstacles.Count;
+            dup.hurdleCount = hurdles;
+            dup.savedAt = now;
+            idx.entries.Remove(dup);
+            idx.entries.Insert(0, dup);
+            SaveMapIndex(idx);
+            finalName = dup.name;
+            return dup;
+        }
+
+        var entry = new SavedMapEntry
+        {
+            id = id,
+            name = name,
+            origin = origin,
+            width = map.Width,
+            depth = map.Depth,
+            obstacleCount = map.Obstacles.Count,
+            hurdleCount = hurdles,
+            fileName = fileName,
+            savedAt = now,
+            isLegacy = false
+        };
+        idx.entries.Insert(0, entry);
+        SaveMapIndex(idx);
+        finalName = name;
+        return entry;
+    }
+
+    public static List<SavedMapEntry> ListSavedMaps()
+    {
+        var idx = LoadMapIndex();
+        var list = new List<SavedMapEntry>();
+        bool dirty = false;
+
+        for (int i = idx.entries.Count - 1; i >= 0; i--)
+        {
+            var e = idx.entries[i];
+            if (e == null || !File.Exists(SafeRelativePath(e.fileName)))
+            {
+                idx.entries.RemoveAt(i);
+                dirty = true;
+            }
+        }
+        if (dirty) SaveMapIndex(idx);
+
+        bool hasNav = false, hasCourse = false;
+        foreach (var e in idx.entries)
+        {
+            list.Add(e);
+            if (e.origin == MapOriginKind.Course) hasCourse = true;
+            else hasNav = true;
+        }
+
+        if (!hasNav) TryAppendLegacyMap(list, MapOriginKind.Navigation);
+        if (!hasCourse) TryAppendLegacyMap(list, MapOriginKind.Course);
+        return list;
+    }
+
+    static void TryAppendLegacyMap(List<SavedMapEntry> list, MapOriginKind origin)
+    {
+        string legacyFile = LegacyMapFileName(origin);
+        if (!File.Exists(SafeRelativePath(legacyFile))) return;
+        try
+        {
+            var data = LoadRelative<MapData>(legacyFile);
+            if (data == null) return;
+            var map = data.Restore();
+            int hurdles = 0;
+            foreach (var o in map.Obstacles)
+                if (o.Kind == ObstacleKind.Hurdle) hurdles++;
+            list.Add(new SavedMapEntry
+            {
+                id = "legacy_" + legacyFile,
+                name = origin == MapOriginKind.Course ? "기본 저장 코스 맵" : "기본 저장 길찾기 맵",
+                origin = origin,
+                width = map.Width,
+                depth = map.Depth,
+                obstacleCount = map.Obstacles.Count,
+                hurdleCount = hurdles,
+                fileName = legacyFile,
+                savedAt = "",
+                isLegacy = true
+            });
+        }
+        catch { }
+    }
+
+    public static ContinuousMap LoadSavedMap(SavedMapEntry entry)
+    {
+        if (entry == null) throw new InvalidDataException("선택된 맵이 없습니다.");
+        var data = LoadRelative<MapData>(entry.fileName);
+        if (data == null) throw new InvalidDataException("저장된 맵 파일을 읽을 수 없습니다.");
+        return data.Restore();
+    }
+
+    public static bool DeleteSavedMapEntry(SavedMapEntry entry)
+    {
+        if (entry == null) return false;
+        DeleteRelative(entry.fileName);
+        if (!entry.isLegacy)
+        {
+            var idx = LoadMapIndex();
+            idx.entries.RemoveAll(e => e == null || e.id == entry.id);
+            SaveMapIndex(idx);
+
+            // 동일 출처의 남은 최신 맵이 있으면 레거시 파일 동기화, 없으면 함께 정리
+            string legacyName = LegacyMapFileName(entry.origin);
+            var nextSame = idx.entries.FirstOrDefault(e => e != null && e.origin == entry.origin);
+            if (nextSame == null)
+            {
+                DeleteRelative(legacyName);
+            }
+            else
+            {
+                try
+                {
+                    var remaining = LoadSavedMap(nextSame);
+                    DataFiles.Save(legacyName, MapData.Capture(remaining));
+                }
+                catch { DeleteRelative(legacyName); }
+            }
+        }
+        return true;
+    }
+
+    static int CountSavedMapsData() => ListSavedMaps().Count;
+
+    /// <summary>
+    /// 저장된 맵 목록(map-library.json, maps/*.json)과 레거시 맵 파일(map.json, course-map.json)을 모두 삭제한다.
+    /// </summary>
+    public static int ClearMapsCategory()
+    {
+        var idx = LoadMapIndex();
+        int removed = 0;
+        bool hasNav = false, hasCourse = false;
+
+        for (int i = idx.entries.Count - 1; i >= 0; i--)
+        {
+            var e = idx.entries[i];
+            if (e == null) { idx.entries.RemoveAt(i); continue; }
+            if (e.origin == MapOriginKind.Course) hasCourse = true;
+            else hasNav = true;
+            DeleteRelative(e.fileName);
+            idx.entries.RemoveAt(i);
+            removed++;
+        }
+        SaveMapIndex(idx);
+
+        // maps/ 폴더 내 혹시 남은 고아 파일 정리
+        string mapsDir = Path.Combine(RootFolder, "maps");
+        if (Directory.Exists(mapsDir))
+        {
+            foreach (string path in Directory.GetFiles(mapsDir, "*.json", SearchOption.TopDirectoryOnly))
+                DeleteFilePath(path);
+        }
+
+        if (DeleteFilePath(SafeRelativePath("map")) && !hasNav) removed++;
+        if (DeleteFilePath(SafeRelativePath("course-map")) && !hasCourse) removed++;
+        return removed;
+    }
+
     public static int ClearCategory(ResetDataCategory category)
     {
         switch (category)
@@ -1193,6 +1455,7 @@ public static class ModelLibrary
             case ResetDataCategory.Walk: return ClearMotorCategory(MotorTask.Walk);
             case ResetDataCategory.Jump: return ClearMotorCategory(MotorTask.Jump);
             case ResetDataCategory.Navigation: return ClearNavigationCategory();
+            case ResetDataCategory.Maps: return ClearMapsCategory();
             default: return 0;
         }
     }

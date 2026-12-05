@@ -160,7 +160,7 @@ public sealed partial class SimulationView
         string suggestion = app.SuggestNavigationModelName();
         OpenNameInputModal(
             "길찾기 AI 모델 저장",
-            "원하는 이름으로 여러 길찾기 정책을 저장하고 불러올 수 있습니다.",
+            "원하는 이름으로 길찾기 정책과 현재 길찾기 맵을 함께 저장하고 불러올 수 있습니다.",
             suggestion,
             "저장",
             raw =>
@@ -253,7 +253,7 @@ public sealed partial class SimulationView
         string suggestion = app.SuggestNavigationSettingsName();
         OpenNameInputModal(
             "길찾기 설정 저장",
-            "현재 길찾기 AI 알고리즘·보상·탐험률·초기값을 통합 저장소에 이름으로 저장합니다.",
+            "현재 길찾기 AI 설정값과 길찾기 맵을 통합 저장소에 이름으로 함께 저장합니다.",
             suggestion,
             "저장",
             raw =>
@@ -311,12 +311,87 @@ public sealed partial class SimulationView
                     SetNameModalError("유효한 기록 이름을 입력하세요.");
                     return false;
                 }
-                if (motor.SaveLastCourseToLeaderboard(clean, out string msg))
+                if (motor.TryPreviewLeaderboardEviction(out var evicted))
                 {
-                    onSaved?.Invoke(msg);
+                    nameInputModal.gameObject.SetActive(false);
+                    ConfirmThree(
+                        $"새 기록 등록으로 5위 기록 '{evicted.recordName}'({evicted.timeSeconds:F2}초)이(가) 리더보드에서 밀려납니다.\n이 기록의 모델·설정·맵을 내 저장소에 따로 저장해 둘까요?",
+                        "저장 후 등록",
+                        "저장 안 하고 등록",
+                        "취소",
+                        onPrimary: () =>
+                        {
+                            OpenNameInputModal(
+                                "밀려나는 5위 기록 백업 저장",
+                                $"'{evicted.recordName}' 기록의 걷기·점프·길찾기 모델과 코스 맵을 저장할 이름을 확인하세요.",
+                                evicted.recordName,
+                                "백업 후 등록",
+                                backupRaw =>
+                                {
+                                    string backupClean = ModelLibrary.SanitizeName(backupRaw);
+                                    if (string.IsNullOrEmpty(backupClean))
+                                    {
+                                        SetNameModalError("유효한 백업 이름을 입력하세요. (특수문자 제외)");
+                                        return false;
+                                    }
+                                    if (motor.SaveLastCourseToLeaderboard(clean, backupEvicted: true, out string msg, backupName: backupClean))
+                                    {
+                                        onSaved?.Invoke(msg);
+                                        return true;
+                                    }
+                                    SetNameModalError(msg);
+                                    return false;
+                                });
+                        },
+                        onSecondary: () =>
+                        {
+                            if (motor.SaveLastCourseToLeaderboard(clean, backupEvicted: false, out string msg))
+                                onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
+                        });
                     return true;
                 }
-                SetNameModalError(msg);
+                if (motor.SaveLastCourseToLeaderboard(clean, backupEvicted: false, out string directMsg))
+                {
+                    onSaved?.Invoke(directMsg);
+                    return true;
+                }
+                SetNameModalError(directMsg);
+                return false;
+            });
+    }
+
+    public void PromptExportLeaderboardEntry(LeaderboardEntry entry, Action<string> onSaved = null)
+    {
+        if (entry == null) return;
+        OpenNameInputModal(
+            "내 저장소에 따로 저장",
+            $"'{entry.recordName}' 기록의 모델·설정·코스 맵을 일반 로컬 저장소에 독립 복사합니다.\n이후 리더보드에서 밀려나거나 초기화해도 유지됩니다.",
+            entry.recordName,
+            "따로 저장",
+            raw =>
+            {
+                string clean = ModelLibrary.SanitizeName(raw);
+                if (string.IsNullOrEmpty(clean))
+                {
+                    SetNameModalError("유효한 저장 이름을 입력하세요. (특수문자 제외)");
+                    return false;
+                }
+                if (ModelLibrary.ExportLeaderboardEntryToLibrary(clean, entry, out string summary))
+                {
+                    if (leaderboardStatusText != null)
+                    {
+                        leaderboardStatusText.text = summary;
+                        leaderboardStatusText.color = new Color(.56f, .90f, .73f);
+                    }
+                    RebuildLayout(leaderboardWindow);
+                    RefreshSelectedModelLabels();
+                    RefreshDataResetModal();
+                    onSaved?.Invoke(summary);
+                    return true;
+                }
+                SetNameModalError(summary);
                 return false;
             });
     }
@@ -522,7 +597,7 @@ public sealed partial class SimulationView
                     else
                     {
                         Confirm(
-                            $"'{entry.name}' 항목을 불러오시겠습니까?\n불러오면 현재 설정된 값들이 저장된 값으로 변경됩니다.",
+                            $"'{entry.name}' 항목을 불러오시겠습니까?\n불러오면 현재 설정값과 길찾기 맵이 저장된 내용으로 변경됩니다.",
                             "불러오기",
                             "취소",
                             applyAction);
@@ -624,13 +699,13 @@ public sealed partial class SimulationView
         modelListResetCategory = ResetDataCategory.Maps;
         modelListTitle.text = forCourse ? "저장된 맵 목록 (최종 코스)" : "저장된 맵 목록 (길찾기)";
         if (modelListSubtitle != null)
-            modelListSubtitle.text = "저장된 맵을 클릭하면 현재 편집 중인 맵으로 불러옵니다. ([길찾기] · [코스] 통합 목록)";
+            modelListSubtitle.text = "저장된 맵을 클릭하면 현재 편집 중인 맵으로 불러옵니다. ([길찾기] · [코스] · [리더보드] · [길찾기 AI] 통합 목록)";
         if (modelListResetBtn != null) Caption(modelListResetBtn, "맵 목록 전체 초기화");
         modelListStatus.text = "";
 
         modelListRefresh = () =>
         {
-            var entries = ModelLibrary.ListSavedMaps();
+            var entries = ModelLibrary.ListSavedMaps(includeLeaderboard: true);
             if (modelListResetBtn != null)
                 modelListResetBtn.interactable = ModelLibrary.CountSavedData(ResetDataCategory.Maps) > 0;
             PopulateMapList(entries,
@@ -729,7 +804,15 @@ public sealed partial class SimulationView
                 Label(selectRect, sub, 11, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.2f);
 
                 var delBtn = MakeButton(row, "삭제", () => onDelete(captured), false, 38, fontSizeOverride: 12);
-                UiKit.StyleButton(delBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
+                if (captured.IsReadOnlySource)
+                {
+                    delBtn.interactable = false;
+                    UiKit.StyleButton(delBtn, false, customBase: new Color(.22f, .24f, .28f, .7f));
+                }
+                else
+                {
+                    UiKit.StyleButton(delBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
+                }
                 var delLe = delBtn.GetComponent<LayoutElement>();
                 delLe.minWidth = delLe.preferredWidth = 56f;
                 delLe.flexibleWidth = 0f;
@@ -1255,10 +1338,11 @@ public sealed partial class SimulationView
                     $"걷기: {entry.walkLabel}  /  점프: {entry.jumpLabel}\n길찾기: {entry.navLabel}",
                     11, 0, UiKit.Subtle, TextAnchor.UpperLeft, lineSpacing: 1.22f);
 
-                // 4행: 모델 불러오기 + 삭제 버튼
+                // 4행: 불러오기 · 따로 저장 · 삭제 버튼
+                var capturedEntry = entry;
                 var actRow = Rect(card, "ActRow");
                 var actHlg = actRow.gameObject.AddComponent<HorizontalLayoutGroup>();
-                actHlg.spacing = 6;
+                actHlg.spacing = 5;
                 actHlg.childControlWidth = actHlg.childControlHeight = true;
                 actHlg.childForceExpandWidth = false;
                 actHlg.childForceExpandHeight = true;
@@ -1266,34 +1350,59 @@ public sealed partial class SimulationView
                 actLe.minHeight = actLe.preferredHeight = 28f;
                 actLe.flexibleHeight = 0f;
 
-                var loadBtn = MakeButton(actRow, "모델 불러오기", () =>
+                var loadBtn = MakeButton(actRow, "불러오기", () =>
                 {
                     Confirm(
-                        $"'{entry.recordName}' 기록을 불러오시겠습니까?\n불러오면 현재 설정된 값들이 저장된 값으로 변경됩니다.",
+                        $"'{capturedEntry.recordName}' 기록을 불러오시겠습니까?\n불러오면 현재 설정된 값들이 저장된 값으로 변경됩니다.",
                         "불러오기",
                         "취소",
                         () =>
                         {
-                            string feedback = app.LoadModelsFromLeaderboard(entry);
+                            string feedback = app.LoadModelsFromLeaderboard(capturedEntry);
                             leaderboardStatusText.text = feedback;
                             leaderboardStatusText.color = new Color(.78f, .88f, 1f);
                             RebuildLayout(leaderboardWindow);
                         });
                 }, false, 28, fontSizeOverride: 12);
                 UiKit.StyleButton(loadBtn, false, customBase: new Color(.19f, .28f, .42f, 1f));
-                loadBtn.GetComponent<LayoutElement>().flexibleWidth = 1f;
+                var loadLe = loadBtn.GetComponent<LayoutElement>();
+                loadLe.minWidth = 74f;
+                loadLe.flexibleWidth = 1f;
+                loadBtn.gameObject.AddComponent<TooltipTrigger>().Bind(tooltip,
+                    "리더보드 기록 불러오기",
+                    "이 기록에 사용된 걷기·점프·길찾기 모델과 코스 맵을 현재 화면에 불러옵니다.",
+                    badgeImage: null);
+
+                var exportBtn = MakeButton(actRow, "따로 저장", () =>
+                {
+                    PromptExportLeaderboardEntry(capturedEntry);
+                }, false, 28, fontSizeOverride: 12);
+                UiKit.StyleButton(exportBtn, false, customBase: new Color(.17f, .34f, .28f, 1f));
+                var exportLe = exportBtn.GetComponent<LayoutElement>();
+                exportLe.minWidth = exportLe.preferredWidth = 82f;
+                exportLe.flexibleWidth = 0f;
+                exportBtn.gameObject.AddComponent<TooltipTrigger>().Bind(tooltip,
+                    "내 저장소에 따로 저장",
+                    "이 기록의 모델·설정·코스 맵을 일반 로컬 저장소에 독립 복사합니다. 이후 리더보드에서 밀려나거나 초기화해도 유지됩니다.",
+                    badgeImage: null);
 
                 var delBtn = MakeButton(actRow, "삭제", () =>
                 {
-                    ModelLibrary.DeleteLeaderboardEntry(entry.id);
-                    leaderboardStatusText.text = $"'{entry.recordName}' 기록을 삭제했습니다.";
+                    ModelLibrary.DeleteLeaderboardEntry(capturedEntry.id);
+                    leaderboardStatusText.text = $"'{capturedEntry.recordName}' 기록을 삭제했습니다.";
                     leaderboardStatusText.color = muted;
                     RefreshLeaderboardWindow();
+                    RefreshSelectedModelLabels();
+                    RefreshDataResetModal();
                 }, false, 28, fontSizeOverride: 12);
                 UiKit.StyleButton(delBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
                 var delLe = delBtn.GetComponent<LayoutElement>();
-                delLe.minWidth = delLe.preferredWidth = 52f;
+                delLe.minWidth = delLe.preferredWidth = 50f;
                 delLe.flexibleWidth = 0f;
+                delBtn.gameObject.AddComponent<TooltipTrigger>().Bind(tooltip,
+                    "리더보드 기록 삭제",
+                    "이 기록을 리더보드에서 삭제합니다. 따로 저장해 둔 일반 저장소 항목은 삭제되지 않습니다.",
+                    badgeImage: null);
             }
         }
 

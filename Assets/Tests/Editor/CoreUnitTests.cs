@@ -54,6 +54,11 @@ public static class CoreUnitTests
             ("ModelLibrary_PerCharacterLeaderboardTop5", TestPerCharacterLeaderboard),
             ("ModelLibrary_IndividualCategoryReset", TestIndividualCategoryReset),
             ("ModelLibrary_NamedMapsAndReset", TestNamedMapsAndReset),
+            ("ModelLibrary_LeaderboardMapSnapshotAndUnifiedMapList", TestLeaderboardMapSnapshot),
+            ("ModelLibrary_NavigationMapSnapshotRoundTrip", TestNavigationMapSnapshotRoundTrip),
+            ("ModelLibrary_LeaderboardEvictionDetectionAndBackup", TestLeaderboardEvictionAndBackup),
+            ("ModelLibrary_LeaderboardExportSurvivesResetAndReload", TestLeaderboardExportSurvivesReset),
+            ("ModelLibrary_PreparedLeaderboardExportWalkJumpAndMap", TestPreparedLeaderboardExport),
         };
 
         passed = 0;
@@ -962,6 +967,620 @@ public static class CoreUnitTests
                 "Legacy map.json and course-map.json must be removed on map reset.");
             Assert(ModelLibrary.CountSavedData(ResetDataCategory.Walk) == 1,
                 "Clearing Maps must not affect Walk saved data.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestLeaderboardMapSnapshot()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_LbMapTest_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            // 1. 커스텀 14x18 코스 맵(벽 + 낮은 허들 포함)을 리더보드 스냅샷과 함께 저장
+            var customCourse = new ContinuousMap(14, 18);
+            Assert(customCourse.TryEndpoint(new Vector2(7f, 2f), true, out _), "Custom start failed.");
+            Assert(customCourse.TryEndpoint(new Vector2(7f, 16f), false, out _), "Custom goal failed.");
+            Assert(customCourse.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(4.5f, 7f), 0f, 1.2f), out _), "Custom wall failed.");
+            Assert(customCourse.TryObstacle(-1, new MapObstacle(ObstacleKind.Hurdle, new Vector2(7f, 11f), 0f, 1f), out _), "Custom hurdle failed.");
+
+            var lbEntry = new LeaderboardEntry
+            {
+                timeSeconds = 18.4f, distance = 16.2f, collisions = 0, jumpSummary = "성공",
+                character = CharacterKind.Technyong, courseName = "커스텀 코스 (14×18)",
+                walkLabel = "기본 추천 버전", jumpLabel = "기본 추천 버전", navLabel = "일반 탐색 (A*)"
+            };
+            var lbSnap = new LeaderboardSnapshot
+            {
+                hasCourseMap = true,
+                courseMap = MapData.Capture(customCourse),
+                courseTimeLimit = 90f
+            };
+            Assert(ModelLibrary.SaveLeaderboardEntry("커스텀맵_1위", lbEntry, lbSnap, out int rank, out _) && rank == 1,
+                "Saving leaderboard entry with custom course map failed.");
+
+            // 구버전 스냅샷(맵 미포함) 하위 호환 항목도 함께 저장
+            var legacyLbEntry = new LeaderboardEntry
+            {
+                timeSeconds = 22.0f, distance = 15.0f, collisions = 0, jumpSummary = "성공",
+                character = CharacterKind.Human, courseName = "추천 코스 1 (기본)",
+                walkLabel = "기본 추천 버전", jumpLabel = "기본 추천 버전", navLabel = "일반 탐색 (A*)"
+            };
+            Assert(ModelLibrary.SaveLeaderboardEntry("구버전_맵없음", legacyLbEntry, new LeaderboardSnapshot { hasCourseMap = false }, out _, out _),
+                "Saving legacy leaderboard snapshot without map failed.");
+
+            // 2. 디스크 재조회(앱 재시작 시뮬레이션): 최종 코스 원본 맵 복원 & 길찾기 허들 제외 맵 복원
+            var reloadedSnap = ModelLibrary.LoadLeaderboardSnapshot(lbEntry.id);
+            Assert(reloadedSnap != null && reloadedSnap.hasCourseMap && Mathf.Abs(reloadedSnap.courseTimeLimit - 90f) < 1e-3f,
+                "Reloaded leaderboard snapshot missing courseMap or courseTimeLimit.");
+            Assert(ModelLibrary.TryLoadLeaderboardMap(lbEntry.id, out var restoredCourseMap),
+                "TryLoadLeaderboardMap failed for saved custom map.");
+            Assert(restoredCourseMap.MapKey() == customCourse.MapKey() && restoredCourseMap.Width == 14 && restoredCourseMap.Depth == 18,
+                "Restored custom course map key/dimensions mismatch.");
+
+            int courseHurdles = 0;
+            foreach (var o in restoredCourseMap.Obstacles)
+                if (o.Kind == ObstacleKind.Hurdle) courseHurdles++;
+            Assert(courseHurdles == 1, "Restored course map must keep original hurdle.");
+
+            var strippedNavMap = RunningCourse.MapWithoutHurdles(restoredCourseMap);
+            Assert(strippedNavMap.Width == 14 && strippedNavMap.Depth == 18 && strippedNavMap.Obstacles.Count == 1,
+                "Navigation map stripped from leaderboard must keep wall and remove hurdle.");
+            foreach (var o in strippedNavMap.Obstacles)
+                Assert(o.Kind != ObstacleKind.Hurdle, "Stripped navigation map must have 0 hurdles.");
+
+            // 구버전 스냅샷(맵 없음)은 예외 없이 false 반환
+            Assert(!ModelLibrary.TryLoadLeaderboardMap(legacyLbEntry.id, out var legacyOut) && legacyOut == null,
+                "Legacy leaderboard entry without courseMap must return false safely.");
+
+            // 3. 통합 맵 목록(includeLeaderboard: true)에 [리더보드 · 테크뇽] 표시 & 삭제/맵초기화 보호 확인
+            var unifiedMaps = ModelLibrary.ListSavedMaps(includeLeaderboard: true);
+            Assert(unifiedMaps.Count == 1 && unifiedMaps[0].IsLeaderboard &&
+                   unifiedMaps[0].SourceTag == "[리더보드 · 테크뇽]" && unifiedMaps[0].name == "커스텀맵_1위" &&
+                   unifiedMaps[0].width == 14 && unifiedMaps[0].depth == 18 && unifiedMaps[0].hurdleCount == 1,
+                "Unified map list must surface leaderboard map with '[리더보드 · 테크뇽]' tag and exact metadata.");
+            Assert(ModelLibrary.LoadSavedMap(unifiedMaps[0]).MapKey() == customCourse.MapKey(),
+                "LoadSavedMap on leaderboard entry must restore exact course map.");
+            Assert(!ModelLibrary.DeleteSavedMapEntry(unifiedMaps[0]),
+                "DeleteSavedMapEntry must refuse deleting leaderboard map entries.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Maps) == 0 && ModelLibrary.ClearMapsCategory() == 0,
+                "Map-only reset must not count or delete leaderboard maps.");
+            Assert(ModelLibrary.ListLeaderboard(CharacterKind.Technyong).Count == 1,
+                "Leaderboard entry must remain intact after map reset.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestNavigationMapSnapshotRoundTrip()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_NavMapTest_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            // 1. 커스텀 11x13 길찾기 맵 생성 (장애물 2개 배치)
+            var customMap = new ContinuousMap(11, 13);
+            Assert(customMap.TryEndpoint(new Vector2(2f, 2f), true, out _), "Custom start failed.");
+            Assert(customMap.TryEndpoint(new Vector2(9f, 11f), false, out _), "Custom goal failed.");
+            Assert(customMap.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(4.5f, 6.5f), 0f, 1.1f), out _), "Wall 1 failed.");
+            Assert(customMap.TryObstacle(-1, new MapObstacle(ObstacleKind.Crate, new Vector2(7.5f, 4.5f), 20f, 1.0f), out _), "Crate 1 failed.");
+
+            // 2. Q-learning / DQN / REINFORCE 모델 학습 후 커스텀 맵과 함께 저장 + 수동 설정 저장
+            foreach (LearningMethod method in Enum.GetValues(typeof(LearningMethod)))
+            {
+                int eps = method == LearningMethod.QLearning ? 220 : 90;
+                var trained = TrainQuickNavModel(customMap, method, eps, 610 + (int)method * 19);
+                trained.hasSettings = true;
+                trained.savedSettings = new SimulationView.NavigationPreferences
+                {
+                    usesLearning = true,
+                    learning = method,
+                    values = new[] { "30", "-2.5", "-0.04", eps.ToString(), "180", "0.45", "1", "0.02", "0.993", "3" }
+                };
+                ModelLibrary.SaveNavigationModel($"NavWithMap_{method}", trained, customMap, true, out string savedName);
+                Assert(savedName == $"NavWithMap_{method}", "Saved nav model name mismatch.");
+            }
+
+            ModelLibrary.SaveNavigationSettingsEntry("NavSetWithMap",
+                new SimulationView.NavigationPreferences
+                {
+                    usesLearning = true,
+                    learning = LearningMethod.Dqn,
+                    values = new[] { "35", "-2.2", "-0.03", "300", "200", "0.009", "1", "0.01", "0.994", "3" }
+                },
+                null, customMap, true, out _);
+
+            // 3. 구버전 맵 미포함 항목 하위 호환 확인
+            var legacyNoMap = TrainQuickNavModel(RunningCourse.MapWithoutHurdles(RunningCourse.CreateMap(0)), LearningMethod.Dqn, 20, 777);
+            legacyNoMap.hasSavedMap = false;
+            legacyNoMap.savedMap = null;
+            ModelLibrary.SaveNavigationModel("LegacyNoMapNav", legacyNoMap, null, true, out _);
+
+            // 4. 앱 재시작 시뮬레이션(디스크 재조회): 모든 저장 항목에서 모델·설정·커스텀 맵 복원 및 즉시 시연 성공
+            var entries = ModelLibrary.ListUnifiedNavigationEntries();
+            Assert(entries.Count == 5, $"Expected 5 saved navigation entries, got {entries.Count}.");
+
+            foreach (LearningMethod method in Enum.GetValues(typeof(LearningMethod)))
+            {
+                var entry = entries.Find(e => e.name == $"NavWithMap_{method}");
+                Assert(entry != null, $"Missing saved entry NavWithMap_{method}.");
+                var bundle = ModelLibrary.LoadNavigationBundle(entry);
+                Assert(bundle.HasTrainedPolicy() && bundle.HasValidSettings() && bundle.savedSettings.learning == method,
+                    $"Restored bundle metadata invalid for {method}.");
+                Assert(bundle.TryRestoreSavedMap(out var restoredMap),
+                    $"Saved MapData missing for {method}.");
+                Assert(restoredMap.MapKey() == customMap.MapKey() && restoredMap.Width == 11 && restoredMap.Depth == 13,
+                    $"Restored custom map mismatch for {method}.");
+                Assert(bundle.TryRoute(restoredMap, out var route, out string routeErr) && route.Count >= 2,
+                    $"Immediate demo TryRoute failed on restored custom map for {method}: {routeErr}");
+            }
+
+            var setEntry = entries.Find(e => e.name == "NavSetWithMap");
+            var setBundle = ModelLibrary.LoadNavigationBundle(setEntry);
+            Assert(setBundle.HasValidSettings() && !setBundle.HasTrainedPolicy() &&
+                   setBundle.TryRestoreSavedMap(out var setRestoredMap) && setRestoredMap.MapKey() == customMap.MapKey(),
+                "Manual navigation settings entry must restore saved custom map.");
+
+            var legacyEntry = entries.Find(e => e.name == "LegacyNoMapNav");
+            var legacyBundle = ModelLibrary.LoadNavigationBundle(legacyEntry);
+            Assert(!legacyBundle.TryRestoreSavedMap(out var nullMap) && nullMap == null,
+                "Legacy navigation entry without MapData must return false safely.");
+
+            // 5. 통합 맵 목록에 [길찾기 AI] 출처로 노출되고 맵 삭제 보호 + 길찾기 초기화 시 함께 삭제 검증
+            var unifiedMaps = ModelLibrary.ListSavedMaps(includeLeaderboard: true);
+            var navModelMaps = unifiedMaps.FindAll(m => m.IsNavigationModelMap);
+            Assert(navModelMaps.Count == 4, $"Expected 4 [길찾기 AI] maps in unified map list, got {navModelMaps.Count}.");
+            Assert(navModelMaps[0].SourceTag == "[길찾기 AI]" && navModelMaps[0].IsReadOnlySource,
+                "Navigation model map entry must have '[길찾기 AI]' tag and read-only protection.");
+            Assert(!ModelLibrary.DeleteSavedMapEntry(navModelMaps[0]),
+                "DeleteSavedMapEntry must refuse deleting [길찾기 AI] map entries.");
+            Assert(ModelLibrary.LoadSavedMap(navModelMaps[0]).MapKey() == customMap.MapKey(),
+                "LoadSavedMap on [길찾기 AI] entry must restore exact custom map.");
+
+            Assert(ModelLibrary.ClearNavigationCategory() == 5, "ClearNavigationCategory must delete all 5 navigation items.");
+            Assert(ModelLibrary.ListSavedMaps(includeLeaderboard: true).FindAll(m => m.IsNavigationModelMap).Count == 0,
+                "Clearing Navigation category must also remove all bundled [길찾기 AI] maps.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestLeaderboardEvictionAndBackup()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_LbEvictTest_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            var customCourse = new ContinuousMap(11, 13);
+            Assert(customCourse.TryEndpoint(new Vector2(2f, 2f), true, out _), "Custom course start failed.");
+            Assert(customCourse.TryEndpoint(new Vector2(9f, 11f), false, out _), "Custom course goal failed.");
+            Assert(customCourse.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(5f, 6f), 0f, 1f), out _), "Wall failed.");
+            Assert(customCourse.TryObstacle(-1, new MapObstacle(ObstacleKind.Hurdle, new Vector2(7f, 8f), 0f, 1f), out _), "Hurdle failed.");
+
+            var walkModel = new MotorModel
+            {
+                version = 3,
+                task = MotorTask.Walk,
+                character = CharacterKind.Technyong,
+                rig = MotorRig.LayoutFor(CharacterKind.Technyong),
+                environment = MotorModel.EnvironmentFor(MotorTask.Walk, CharacterKind.Technyong),
+                completedPairs = 15,
+                observations = MotorPolicy.Features,
+                actions = MotorPolicy.Outputs,
+                weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Walk, CharacterKind.Technyong)
+            };
+            var jumpModel = new MotorModel
+            {
+                version = 3,
+                task = MotorTask.Jump,
+                character = CharacterKind.Technyong,
+                rig = MotorRig.LayoutFor(CharacterKind.Technyong),
+                environment = MotorModel.EnvironmentFor(MotorTask.Jump, CharacterKind.Technyong),
+                completedPairs = 12,
+                observations = MotorPolicy.Features,
+                actions = MotorPolicy.Outputs,
+                weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Jump, CharacterKind.Technyong)
+            };
+            var openCourse = RunningCourse.MapWithoutHurdles(customCourse);
+            var navModel = TrainQuickNavModel(openCourse, LearningMethod.Dqn, 16, 404);
+
+            LeaderboardEntry MakeEntry(float time, CourseNavMode navMode = CourseNavMode.LearnedAi) => new LeaderboardEntry
+            {
+                character = CharacterKind.Technyong,
+                courseName = "사용자 코스 (11×13)",
+                timeSeconds = time,
+                distance = 14.2f,
+                collisions = 0,
+                jumpSummary = "성공",
+                walkLabel = "사용자 학습 모델",
+                jumpLabel = "사용자 학습 모델",
+                navLabel = navMode == CourseNavMode.LearnedAi ? "학습 AI · DQN" : "일반 탐색 · A*",
+                walkSource = MotorSource.Learned,
+                jumpSource = MotorSource.Learned,
+                navMode = navMode,
+                hasWalkModel = true,
+                hasJumpModel = true,
+                hasNavModel = navMode == CourseNavMode.LearnedAi
+            };
+
+            // 1. 4개만 있을 때는 밀려나는 항목 없음
+            float[] seedTimes = { 10.5f, 12.0f, 14.0f, 16.0f };
+            for (int i = 0; i < seedTimes.Length; i++)
+            {
+                Assert(ModelLibrary.SaveLeaderboardEntry($"Rank_{i + 1}", MakeEntry(seedTimes[i]), new LeaderboardSnapshot(), out _, out _),
+                    $"Seed rank {i + 1} failed.");
+            }
+            Assert(!ModelLibrary.TryGetEvictedLeaderboardEntry(MakeEntry(9.0f), out _),
+                "With fewer than 5 entries, TryGetEvictedLeaderboardEntry must return false.");
+
+            // 2. 5위 기록(Rank5_Victim, 18.0초)에 모델 3종 + 11×13 코스 맵 스냅샷 등록
+            var victimEntry = MakeEntry(18.0f);
+            var victimSnap = new LeaderboardSnapshot
+            {
+                hasWalkModel = true,
+                walkModel = walkModel,
+                hasJumpModel = true,
+                jumpModel = jumpModel,
+                hasNavModel = true,
+                navModel = navModel,
+                hasCourseMap = true,
+                courseMap = MapData.Capture(customCourse),
+                courseTimeLimit = 75f
+            };
+            Assert(ModelLibrary.SaveLeaderboardEntry("Rank5_Victim", victimEntry, victimSnap, out int r5, out _) && r5 == 5,
+                "Rank5_Victim should register at rank 5.");
+
+            // 3. 느린 6번째 기록(25.0초)은 밀려남 없음
+            Assert(!ModelLibrary.TryGetEvictedLeaderboardEntry(MakeEntry(25.0f), out _),
+                "Slower 6th candidate must not report an evicted entry.");
+
+            // 4. 빠른 6번째 기록(9.5초)은 5위 Rank5_Victim을 밀어내는 것으로 감지
+            var fasterCandidate = MakeEntry(9.5f);
+            Assert(ModelLibrary.TryGetEvictedLeaderboardEntry(fasterCandidate, out var evicted) &&
+                   evicted != null && evicted.recordName == "Rank5_Victim",
+                "Faster 6th candidate must identify Rank5_Victim as evicted 5th entry.");
+
+            // 5. '저장 후 등록' 흐름: 밀려나는 5위 백업 후 새 기록 등록
+            var evictedSnap = ModelLibrary.LoadLeaderboardSnapshot(evicted.id);
+            Assert(ModelLibrary.ExportLeaderboardEntryToLibrary(evicted.recordName, evicted, evictedSnap, out string backupSummary),
+                $"ExportLeaderboardEntryToLibrary failed: {backupSummary}");
+            Assert(backupSummary.Contains("걷기 모델") && backupSummary.Contains("점프 모델") &&
+                   backupSummary.Contains("길찾기 모델") && backupSummary.Contains("코스 맵"),
+                $"Backup summary missing expected items: {backupSummary}");
+
+            Assert(ModelLibrary.SaveLeaderboardEntry("New_Rank1_Fast", fasterCandidate, new LeaderboardSnapshot(), out int newRank, out _) &&
+                   newRank == 1, "New faster record must register at rank 1.");
+
+            // 6. 리더보드에서 Rank5_Victim 제거 + 일반 저장소에 독립 백업 확인
+            var top5 = ModelLibrary.ListLeaderboard(CharacterKind.Technyong);
+            Assert(top5.Count == 5 && top5[0].recordName == "New_Rank1_Fast" &&
+                   !top5.Exists(e => e.recordName == "Rank5_Victim"),
+                "Leaderboard must contain New_Rank1_Fast at #1 and no longer contain Rank5_Victim.");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(evicted.id) == null,
+                "Evicted leaderboard snapshot file must be cleaned up.");
+
+            var backedWalk = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Walk, CharacterKind.Technyong)
+                .Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == "Rank5_Victim");
+            var backedJump = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Jump, CharacterKind.Technyong)
+                .Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == "Rank5_Victim");
+            var backedNav = ModelLibrary.ListUnifiedNavigationEntries(requireTrainedModel: true)
+                .Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == "Rank5_Victim");
+            var backedMap = ModelLibrary.ListSavedMaps(includeLeaderboard: false)
+                .Find(m => m.origin == MapOriginKind.Course && m.name == "Rank5_Victim");
+
+            Assert(backedWalk != null && ArraysEqual(ModelLibrary.LoadMotorModel(backedWalk, MotorTask.Walk, CharacterKind.Technyong).weights, walkModel.weights),
+                "Backed-up Walk model missing or corrupted.");
+            Assert(backedJump != null && ArraysEqual(ModelLibrary.LoadMotorModel(backedJump, MotorTask.Jump, CharacterKind.Technyong).weights, jumpModel.weights),
+                "Backed-up Jump model missing or corrupted.");
+            Assert(backedNav != null && ModelLibrary.LoadNavigationModel(backedNav).HasTrainedPolicy(),
+                "Backed-up Navigation model missing or invalid.");
+            Assert(backedMap != null && ModelLibrary.LoadSavedMap(backedMap).MapKey() == customCourse.MapKey(),
+                "Backed-up Course map missing or mismatched.");
+
+            // 7. 기본 추천 버전 + 일반 탐색만 사용한 기록(구버전 빈 걷기/점프 스냅샷 포함)도 걷기·점프·코스 맵 모두 안전하게 내보내기
+            var preparedEntry = new LeaderboardEntry
+            {
+                character = CharacterKind.Human,
+                courseName = "사용자 코스 (11×13)",
+                timeSeconds = 20.0f,
+                walkSource = MotorSource.Prepared,
+                jumpSource = MotorSource.Prepared,
+                navMode = CourseNavMode.Classical
+            };
+            var preparedLegacySnap = new LeaderboardSnapshot
+            {
+                hasCourseMap = true,
+                courseMap = MapData.Capture(customCourse)
+            };
+            Assert(ModelLibrary.ExportLeaderboardEntryToLibrary("DefaultOnly_Full", preparedEntry, preparedLegacySnap, out string prepMsg),
+                $"Prepared-only export should save walk, jump, and course map: {prepMsg}");
+            Assert(prepMsg.Contains("걷기 모델") && prepMsg.Contains("점프 모델") &&
+                   prepMsg.Contains("코스 맵") && !prepMsg.Contains("길찾기"),
+                $"Prepared-only export summary unexpected: {prepMsg}");
+            var prepWalk = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Walk, CharacterKind.Human)
+                .Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == "DefaultOnly_Full");
+            var prepJump = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Jump, CharacterKind.Human)
+                .Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == "DefaultOnly_Full");
+            Assert(prepWalk != null && ModelLibrary.LoadMotorModel(prepWalk, MotorTask.Walk, CharacterKind.Human).HasValidSettings(MotorTask.Walk, CharacterKind.Human),
+                "Prepared export must save loadable Human Walk model with valid settings.");
+            Assert(prepJump != null && ModelLibrary.LoadMotorModel(prepJump, MotorTask.Jump, CharacterKind.Human).HasValidSettings(MotorTask.Jump, CharacterKind.Human),
+                "Prepared export must save loadable Human Jump model with valid settings.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestLeaderboardExportSurvivesReset()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_LbExportSurvive_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            var customCourse = new ContinuousMap(12, 10);
+            Assert(customCourse.TryEndpoint(new Vector2(2f, 2f), true, out _), "Start failed.");
+            Assert(customCourse.TryEndpoint(new Vector2(10f, 8f), false, out _), "Goal failed.");
+            Assert(customCourse.TryObstacle(-1, new MapObstacle(ObstacleKind.Crate, new Vector2(6f, 5f), 0f, 1f), out _), "Crate failed.");
+            Assert(customCourse.TryObstacle(-1, new MapObstacle(ObstacleKind.Hurdle, new Vector2(8f, 6f), 0f, 1f), out _), "Hurdle failed.");
+
+            var humanWalk = new MotorModel
+            {
+                version = 3,
+                task = MotorTask.Walk,
+                character = CharacterKind.Human,
+                rig = MotorRig.LayoutFor(CharacterKind.Human),
+                environment = MotorModel.EnvironmentFor(MotorTask.Walk, CharacterKind.Human),
+                completedPairs = 18,
+                observations = MotorPolicy.Features,
+                actions = MotorPolicy.Outputs,
+                weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Walk, CharacterKind.Human)
+            };
+            var humanJump = new MotorModel
+            {
+                version = 3,
+                task = MotorTask.Jump,
+                character = CharacterKind.Human,
+                rig = MotorRig.LayoutFor(CharacterKind.Human),
+                environment = MotorModel.EnvironmentFor(MotorTask.Jump, CharacterKind.Human),
+                completedPairs = 11,
+                observations = MotorPolicy.Features,
+                actions = MotorPolicy.Outputs,
+                weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Jump, CharacterKind.Human)
+            };
+            var navOpenMap = RunningCourse.MapWithoutHurdles(customCourse);
+            var qNavModel = TrainQuickNavModel(navOpenMap, LearningMethod.QLearning, 120, 777);
+
+            var entry = new LeaderboardEntry
+            {
+                character = CharacterKind.Human,
+                courseName = "사용자 코스 (12×10)",
+                timeSeconds = 11.4f,
+                distance = 13.5f,
+                collisions = 0,
+                jumpSummary = "성공",
+                walkSource = MotorSource.Learned,
+                jumpSource = MotorSource.Learned,
+                navMode = CourseNavMode.LearnedAi,
+                hasWalkModel = true,
+                hasJumpModel = true,
+                hasNavModel = true
+            };
+            var snap = new LeaderboardSnapshot
+            {
+                hasWalkModel = true,
+                walkModel = humanWalk,
+                hasJumpModel = true,
+                jumpModel = humanJump,
+                hasNavModel = true,
+                navModel = qNavModel,
+                hasCourseMap = true,
+                courseMap = MapData.Capture(customCourse),
+                courseTimeLimit = 80f
+            };
+            Assert(ModelLibrary.SaveLeaderboardEntry("Human_Champ", entry, snap, out int rank, out _) && rank == 1,
+                "Human_Champ leaderboard save failed.");
+
+            // 1. '따로 저장' 실행 + 동일 이름 재저장 시 자동 중복 정리 확인
+            var savedLb = ModelLibrary.ListLeaderboard(CharacterKind.Human)[0];
+            Assert(ModelLibrary.ExportLeaderboardEntryToLibrary("PermanentCopy", savedLb, out string exportMsg),
+                $"Manual export failed: {exportMsg}");
+            Assert(exportMsg.Contains("PermanentCopy") && exportMsg.Contains("걷기 모델") &&
+                   exportMsg.Contains("점프 모델") && exportMsg.Contains("길찾기 모델") && exportMsg.Contains("코스 맵"),
+                $"Export summary mismatch: {exportMsg}");
+
+            Assert(ModelLibrary.ExportLeaderboardEntryToLibrary("PermanentCopy", savedLb, out _),
+                "Second export with same name must succeed via auto-unique naming.");
+
+            // 2. 리더보드 전체 초기화 (스냅샷 파일 삭제)
+            Assert(ModelLibrary.ClearLeaderboard(CharacterKind.Human) == 1, "ClearLeaderboard(Human) must remove 1 entry.");
+            Assert(ModelLibrary.ListLeaderboard(CharacterKind.Human).Count == 0, "Human leaderboard must be empty.");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(savedLb.id) == null, "Leaderboard snapshot must be deleted.");
+
+            // 3. 디스크에서 새로 조회(앱 재시작 시뮬레이션) 시 독립 복사된 모델·맵 온전히 복원 확인
+            var walks = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Walk, CharacterKind.Human);
+            var jumps = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Jump, CharacterKind.Human);
+            var navs = ModelLibrary.ListUnifiedNavigationEntries(requireTrainedModel: true);
+            var maps = ModelLibrary.ListSavedMaps(includeLeaderboard: false);
+
+            var copiedWalk = walks.Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == "PermanentCopy");
+            var copiedJump = jumps.Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == "PermanentCopy");
+            var copiedNav = navs.Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == "PermanentCopy");
+            var copiedMap = maps.Find(m => m.origin == MapOriginKind.Course && m.name == "PermanentCopy");
+            var dupMap = maps.Find(m => m.origin == MapOriginKind.Course && m.name != "PermanentCopy" && m.name.StartsWith("PermanentCopy"));
+
+            Assert(copiedWalk != null && ArraysEqual(ModelLibrary.LoadMotorModel(copiedWalk, MotorTask.Walk, CharacterKind.Human).weights, humanWalk.weights),
+                "Exported Human Walk model did not survive leaderboard reset.");
+            Assert(copiedJump != null && ArraysEqual(ModelLibrary.LoadMotorModel(copiedJump, MotorTask.Jump, CharacterKind.Human).weights, humanJump.weights),
+                "Exported Human Jump model did not survive leaderboard reset.");
+            Assert(copiedNav != null, "Exported Q-learning Nav model did not survive leaderboard reset.");
+            var loadedNav = ModelLibrary.LoadNavigationBundle(copiedNav);
+            Assert(loadedNav.TryRestoreSavedMap(out var restoredNavMap) && restoredNavMap.MapKey() == navOpenMap.MapKey(),
+                "Exported Nav model must carry restored hurdle-free map.");
+            Assert(loadedNav.TryRoute(restoredNavMap, out var route, out string routeErr) && route.Count >= 2,
+                $"Exported Q-learning Nav model failed TryRoute after leaderboard reset: {routeErr}");
+            Assert(copiedMap != null && ModelLibrary.LoadSavedMap(copiedMap).MapKey() == customCourse.MapKey(),
+                "Exported Course map did not survive leaderboard reset.");
+            Assert(dupMap != null, "Duplicate export name should auto-generate a unique name.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestPreparedLeaderboardExport()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_PrepLbExport_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            var course2 = RunningCourse.CreateMap(1);
+            foreach (CharacterKind ch in new[] { CharacterKind.Technyong, CharacterKind.Human })
+            {
+                var walkPrep = MotorModel.CreatePreparedSnapshot(MotorTask.Walk, ch);
+                var jumpPrep = MotorModel.CreatePreparedSnapshot(MotorTask.Jump, ch);
+                Assert(walkPrep.Compatible(MotorTask.Walk, ch) && walkPrep.HasValidSettings(MotorTask.Walk, ch),
+                    $"Prepared Walk snapshot invalid for {ch}.");
+                Assert(jumpPrep.Compatible(MotorTask.Jump, ch) && jumpPrep.HasValidSettings(MotorTask.Jump, ch),
+                    $"Prepared Jump snapshot invalid for {ch}.");
+
+                var entry = new LeaderboardEntry
+                {
+                    character = ch,
+                    courseName = "추천 코스 2 (다중 허들)",
+                    timeSeconds = 19.5f,
+                    distance = 22.0f,
+                    collisions = 0,
+                    jumpSummary = "성공 (2/2)",
+                    walkLabel = "기본 추천 버전",
+                    jumpLabel = "기본 추천 버전",
+                    navLabel = "일반 탐색 (A*)",
+                    walkSource = MotorSource.Prepared,
+                    jumpSource = MotorSource.Prepared,
+                    navMode = CourseNavMode.Classical,
+                    hasWalkModel = true,
+                    hasJumpModel = true,
+                    hasNavModel = false
+                };
+                var snap = new LeaderboardSnapshot
+                {
+                    hasWalkModel = true,
+                    walkModel = walkPrep,
+                    hasWalkSettings = true,
+                    walkSettings = walkPrep.savedSettings,
+                    walkTarget = walkPrep.savedWalkTarget,
+                    hasJumpModel = true,
+                    jumpModel = jumpPrep,
+                    hasJumpSettings = true,
+                    jumpSettings = jumpPrep.savedSettings,
+                    hasCourseMap = true,
+                    courseMap = MapData.Capture(course2),
+                    courseTimeLimit = 65f
+                };
+
+                string recName = $"PrepRun_{ch}";
+                Assert(ModelLibrary.SaveLeaderboardEntry(recName, entry, snap, out int rank, out _) && rank == 1,
+                    $"Prepared leaderboard save failed for {ch}.");
+                var lbItem = ModelLibrary.ListLeaderboard(ch)[0];
+
+                string backupName = $"PrepBackup_{ch}";
+                Assert(ModelLibrary.ExportLeaderboardEntryToLibrary(backupName, lbItem, out string summary),
+                    $"Prepared export failed for {ch}: {summary}");
+                Assert(summary.Contains("걷기 모델") && summary.Contains("점프 모델") && summary.Contains("코스 맵"),
+                    $"Prepared export summary missing expected items for {ch}: {summary}");
+
+                // 리더보드 초기화 후에도 독립 복사본이 남아 정상 불러오기 및 정책 생성 가능해야 함
+                ModelLibrary.ClearLeaderboard(ch);
+                Assert(ModelLibrary.ListLeaderboard(ch).Count == 0, $"Leaderboard should be empty for {ch}.");
+
+                var walkEntry = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Walk, ch)
+                    .Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == backupName);
+                var jumpEntry = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Jump, ch)
+                    .Find(e => e.kind == SavedEntryKind.TrainedModel && e.name == backupName);
+                var mapEntry = ModelLibrary.ListSavedMaps(includeLeaderboard: false)
+                    .Find(m => m.origin == MapOriginKind.Course && m.name == backupName);
+
+                Assert(walkEntry != null, $"Exported Prepared Walk entry missing for {ch}.");
+                Assert(jumpEntry != null, $"Exported Prepared Jump entry missing for {ch}.");
+                Assert(mapEntry != null, $"Exported Prepared Course map missing for {ch}.");
+
+                var loadedWalk = ModelLibrary.LoadMotorBundle(walkEntry, MotorTask.Walk, ch);
+                var loadedJump = ModelLibrary.LoadMotorBundle(jumpEntry, MotorTask.Jump, ch);
+                Assert(loadedWalk.Compatible(MotorTask.Walk, ch) && loadedWalk.HasValidSettings(MotorTask.Walk, ch),
+                    $"Loaded Prepared Walk bundle invalid for {ch}.");
+                Assert(loadedJump.Compatible(MotorTask.Jump, ch) && loadedJump.HasValidSettings(MotorTask.Jump, ch),
+                    $"Loaded Prepared Jump bundle invalid for {ch}.");
+                Assert(ModelLibrary.LoadSavedMap(mapEntry).MapKey() == course2.MapKey(),
+                    $"Loaded Prepared Course map mismatch for {ch}.");
+
+                // 복원된 가중치로 실제 MotorPolicy 인스턴스 생성 가능 여부 검증
+                var walkPolicy = new MotorPolicy(MotorTask.Walk, ch, loadedWalk.weights);
+                var jumpPolicy = new MotorPolicy(MotorTask.Jump, ch, loadedJump.weights);
+                Assert(walkPolicy != null && jumpPolicy != null, "MotorPolicy instantiation failed.");
+            }
         }
         finally
         {

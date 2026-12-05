@@ -324,6 +324,13 @@ public sealed class MotorSimulation : MonoBehaviour
         ReplaceCourseMap(navMap, "길찾기 맵을 최종 코스로 불러왔습니다." + hurdleHint + " " + CourseEditAiWarning);
     }
 
+    public void ApplyLeaderboardCourseMap(ContinuousMap map, string status)
+    {
+        if (map == null) return;
+        courseMapEditedByUser = true;
+        ReplaceCourseMap(map, status);
+    }
+
     void ReplaceCourseMap(ContinuousMap map, string status)
     {
         courseEditor.Load(map);
@@ -767,8 +774,14 @@ public sealed class MotorSimulation : MonoBehaviour
         lastCourseNavMode = view.CourseNavigationMode;
         lastCourseSearch = view.CourseSearch;
         lastCourseRecAi = view.CourseRecommendedAi;
-        lastCourseWalkModel = lastCourseWalkSource == MotorSource.Learned ? TryPeekMotorModel(MotorTask.Walk) : null;
-        lastCourseJumpModel = lastCourseJumpSource == MotorSource.Learned ? TryPeekMotorModel(MotorTask.Jump) : null;
+        var learnedWalk = lastCourseWalkSource == MotorSource.Learned ? TryPeekMotorModel(MotorTask.Walk) : null;
+        var learnedJump = lastCourseJumpSource == MotorSource.Learned ? TryPeekMotorModel(MotorTask.Jump) : null;
+        lastCourseWalkModel = (learnedWalk != null && learnedWalk.Compatible(MotorTask.Walk, CurrentChar))
+            ? JsonUtility.FromJson<MotorModel>(JsonUtility.ToJson(learnedWalk))
+            : MotorModel.CreatePreparedSnapshot(MotorTask.Walk, CurrentChar);
+        lastCourseJumpModel = (learnedJump != null && learnedJump.Compatible(MotorTask.Jump, CurrentChar))
+            ? JsonUtility.FromJson<MotorModel>(JsonUtility.ToJson(learnedJump))
+            : MotorModel.CreatePreparedSnapshot(MotorTask.Jump, CurrentChar);
         lastCourseNavModel = lastCourseNavMode == CourseNavMode.LearnedAi && app.TryNavigationModel(out var usedNav, out _)
             ? usedNav : null;
         lastCourseEntry = null;
@@ -1224,18 +1237,48 @@ public sealed class MotorSimulation : MonoBehaviour
             ? ModelLibrary.SuggestLeaderboardName(lastCourseEntry.character, courseEditor.Map, lastCourseEntry.timeSeconds)
             : ModelLibrary.SuggestLeaderboardName(CurrentChar, courseEditor.Map, time);
 
-    public bool SaveLastCourseToLeaderboard(string rawName, out string message)
+    public bool TryPreviewLeaderboardEviction(out LeaderboardEntry evicted)
+    {
+        evicted = null;
+        if (lastCourseEntry == null) return false;
+        return ModelLibrary.TryGetEvictedLeaderboardEntry(lastCourseEntry, out evicted);
+    }
+
+    public bool SaveLastCourseToLeaderboard(string rawName, out string message) =>
+        SaveLastCourseToLeaderboard(rawName, backupEvicted: false, out message);
+
+    public bool SaveLastCourseToLeaderboard(string rawName, bool backupEvicted, out string message, string backupName = null)
     {
         if (lastCourseEntry == null)
         {
             message = "저장할 완주 기록이 없습니다.";
             return false;
         }
-        bool ok = ModelLibrary.SaveLeaderboardEntry(rawName, lastCourseEntry, lastCourseSnapshot, out _, out message);
+        string cleanName = ModelLibrary.SanitizeName(rawName);
+        if (string.IsNullOrEmpty(cleanName))
+        {
+            message = "기록 이름을 입력하세요.";
+            return false;
+        }
+
+        string backupNote = "";
+        if (backupEvicted && ModelLibrary.TryGetEvictedLeaderboardEntry(lastCourseEntry, out var evicted))
+        {
+            var evictedSnap = ModelLibrary.LoadLeaderboardSnapshot(evicted.id);
+            string targetBackupName = string.IsNullOrWhiteSpace(backupName) ? evicted.recordName : backupName;
+            bool backedUp = ModelLibrary.ExportLeaderboardEntryToLibrary(targetBackupName, evicted, evictedSnap, out string backupMsg);
+            backupNote = backedUp ? $"\n백업 완료: {backupMsg}" : $"\n({backupMsg})";
+        }
+
+        bool ok = ModelLibrary.SaveLeaderboardEntry(cleanName, lastCourseEntry, lastCourseSnapshot, out _, out message);
         if (ok)
         {
             lastCourseSavedToLeaderboard = true;
+            if (!string.IsNullOrEmpty(backupNote))
+                message += backupNote;
             view?.RefreshLeaderboardWindow(lastCourseEntry.character);
+            view?.RefreshSelectedModelLabels();
+            view?.RefreshDataResetModal();
         }
         return ok;
     }
@@ -1760,6 +1803,33 @@ public sealed class MotorSimulation : MonoBehaviour
             if (success)
             {
                 string courseLabel = ModelLibrary.DescribeCourseName(courseEditor.Map);
+                var walkSnapModel = (lastCourseWalkModel != null && lastCourseWalkModel.Compatible(MotorTask.Walk, CurrentChar))
+                    ? lastCourseWalkModel
+                    : MotorModel.CreatePreparedSnapshot(MotorTask.Walk, CurrentChar);
+                var jumpSnapModel = (lastCourseJumpModel != null && lastCourseJumpModel.Compatible(MotorTask.Jump, CurrentChar))
+                    ? lastCourseJumpModel
+                    : MotorModel.CreatePreparedSnapshot(MotorTask.Jump, CurrentChar);
+                var walkSnapSettings = (walkSnapModel.hasSettings && walkSnapModel.savedSettings != null)
+                    ? walkSnapModel.savedSettings
+                    : MotorSettings.Recommended(MotorTask.Walk, CurrentChar);
+                var jumpSnapSettings = (jumpSnapModel.hasSettings && jumpSnapModel.savedSettings != null)
+                    ? jumpSnapModel.savedSettings
+                    : MotorSettings.Recommended(MotorTask.Jump, CurrentChar);
+                Vector2 walkSnapTarget = (walkSnapModel.hasSettings && ValidTarget(walkSnapModel.savedWalkTarget))
+                    ? walkSnapModel.savedWalkTarget
+                    : (view != null && ValidTarget(view.WalkTarget) ? view.WalkTarget : new Vector2(5f, 8f));
+                if (!walkSnapModel.hasSettings)
+                {
+                    walkSnapModel.hasSettings = true;
+                    walkSnapModel.savedSettings = walkSnapSettings;
+                    walkSnapModel.savedWalkTarget = walkSnapTarget;
+                }
+                if (!jumpSnapModel.hasSettings)
+                {
+                    jumpSnapModel.hasSettings = true;
+                    jumpSnapModel.savedSettings = jumpSnapSettings;
+                }
+
                 lastCourseEntry = new LeaderboardEntry
                 {
                     character = CurrentChar,
@@ -1776,28 +1846,31 @@ public sealed class MotorSimulation : MonoBehaviour
                     navMode = lastCourseNavMode,
                     courseSearch = lastCourseSearch,
                     courseRecommendedAi = lastCourseRecAi,
-                    hasWalkModel = lastCourseWalkModel != null,
-                    hasJumpModel = lastCourseJumpModel != null,
+                    hasWalkModel = true,
+                    hasJumpModel = true,
                     hasNavModel = lastCourseNavModel != null
                 };
                 var navPrefsSnap = view != null ? view.CaptureNavigationSettings() : null;
                 lastCourseSnapshot = new LeaderboardSnapshot
                 {
-                    hasWalkModel = lastCourseWalkModel != null,
-                    walkModel = lastCourseWalkModel,
-                    hasWalkSettings = lastCourseWalkModel != null && lastCourseWalkModel.hasSettings,
-                    walkSettings = lastCourseWalkModel != null && lastCourseWalkModel.hasSettings ? lastCourseWalkModel.savedSettings : null,
-                    walkTarget = lastCourseWalkModel != null && lastCourseWalkModel.hasSettings ? lastCourseWalkModel.savedWalkTarget : (view != null ? view.WalkTarget : new Vector2(5, 8)),
-                    walkShowAllEpisodes = lastCourseWalkModel != null && lastCourseWalkModel.savedShowAllEpisodes,
-                    hasJumpModel = lastCourseJumpModel != null,
-                    jumpModel = lastCourseJumpModel,
-                    hasJumpSettings = lastCourseJumpModel != null && lastCourseJumpModel.hasSettings,
-                    jumpSettings = lastCourseJumpModel != null && lastCourseJumpModel.hasSettings ? lastCourseJumpModel.savedSettings : null,
-                    jumpShowAllEpisodes = lastCourseJumpModel != null && lastCourseJumpModel.savedShowAllEpisodes,
+                    hasWalkModel = true,
+                    walkModel = walkSnapModel,
+                    hasWalkSettings = true,
+                    walkSettings = walkSnapSettings,
+                    walkTarget = walkSnapTarget,
+                    walkShowAllEpisodes = walkSnapModel.savedShowAllEpisodes,
+                    hasJumpModel = true,
+                    jumpModel = jumpSnapModel,
+                    hasJumpSettings = true,
+                    jumpSettings = jumpSnapSettings,
+                    jumpShowAllEpisodes = jumpSnapModel.savedShowAllEpisodes,
                     hasNavModel = lastCourseNavModel != null,
                     navModel = lastCourseNavModel,
                     hasNavSettings = (lastCourseNavModel != null && lastCourseNavModel.hasSettings) || navPrefsSnap != null,
-                    navSettings = (lastCourseNavModel != null && lastCourseNavModel.hasSettings) ? lastCourseNavModel.savedSettings : navPrefsSnap
+                    navSettings = (lastCourseNavModel != null && lastCourseNavModel.hasSettings) ? lastCourseNavModel.savedSettings : navPrefsSnap,
+                    hasCourseMap = courseEditor.Map != null,
+                    courseMap = courseEditor.Map != null ? MapData.Capture(courseEditor.Map) : null,
+                    courseTimeLimit = courseTimeLimit
                 };
                 lastCourseSavedToLeaderboard = false;
             }

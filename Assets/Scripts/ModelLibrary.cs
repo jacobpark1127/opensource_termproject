@@ -8,7 +8,7 @@ using UnityEngine;
 
 public enum ModelCategory { Walk, Jump, Navigation }
 public enum SavedEntryKind { TrainedModel, SettingsPreset, Leaderboard }
-public enum MapOriginKind { Navigation, Course }
+public enum MapOriginKind { Navigation, Course, Leaderboard, NavigationModel }
 public enum ResetDataCategory { LeaderboardTechnyong, LeaderboardHuman, Walk, Jump, Navigation, Maps }
 
 [Serializable]
@@ -17,6 +17,9 @@ public sealed class SavedMapEntry
     public string id;
     public string name;
     public MapOriginKind origin;
+    public CharacterKind leaderboardCharacter;
+    public string leaderboardId;
+    public string sourceModelFileName;
     public int width;
     public int depth;
     public int obstacleCount;
@@ -25,7 +28,15 @@ public sealed class SavedMapEntry
     public string savedAt;
     public bool isLegacy;
 
-    public string SourceTag => origin == MapOriginKind.Course ? "[코스]" : "[길찾기]";
+    public bool IsLeaderboard => origin == MapOriginKind.Leaderboard;
+    public bool IsNavigationModelMap => origin == MapOriginKind.NavigationModel;
+    public bool IsReadOnlySource => IsLeaderboard || IsNavigationModelMap;
+
+    public string SourceTag =>
+        origin == MapOriginKind.Leaderboard
+            ? $"[리더보드 · {(leaderboardCharacter == CharacterKind.Human ? "사람" : "테크뇽")}]"
+        : origin == MapOriginKind.NavigationModel ? "[길찾기 AI]"
+        : origin == MapOriginKind.Course ? "[코스]" : "[길찾기]";
 }
 
 [Serializable]
@@ -108,6 +119,9 @@ public sealed class LeaderboardSnapshot
     public NavigationModel navModel;
     public bool hasNavSettings;
     public SimulationView.NavigationPreferences navSettings;
+    public bool hasCourseMap;
+    public MapData courseMap;
+    public float courseTimeLimit;
 }
 
 [Serializable]
@@ -412,6 +426,11 @@ public static class ModelLibrary
         }
 
         bool hasModel = model.HasTrainedPolicy();
+        if (map != null && !model.hasSavedMap)
+        {
+            model.hasSavedMap = true;
+            model.savedMap = MapData.Capture(map);
+        }
         string id = dup != null ? dup.id : $"nav_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N").Substring(0, 6)}";
         string fileName = dup != null ? dup.fileName : Path.Combine("models", id);
         string methodName = SimulationView.LearningNames[(int)model.method];
@@ -476,7 +495,9 @@ public static class ModelLibrary
             cardinalOnly = hasTrained && trainedModelOrNull.cardinalOnly,
             hasTrainedWeights = hasTrained,
             hasSettings = true,
-            savedSettings = prefs
+            savedSettings = prefs,
+            hasSavedMap = map != null,
+            savedMap = map != null ? MapData.Capture(map) : null
         };
         return SaveNavigationModel(rawName, bundle, map, overwrite, out finalName, SavedEntryKind.SettingsPreset);
     }
@@ -802,16 +823,34 @@ public static class ModelLibrary
                     snap.navModel.hasSettings = true;
                     snap.navModel.savedSettings = snap.navSettings;
                 }
+                if (!snap.navModel.hasSavedMap && snap.hasCourseMap && snap.courseMap != null)
+                {
+                    try
+                    {
+                        var navMap = RunningCourse.MapWithoutHurdles(snap.courseMap.Restore());
+                        snap.navModel.hasSavedMap = true;
+                        snap.navModel.savedMap = MapData.Capture(navMap);
+                    }
+                    catch { }
+                }
                 return snap.navModel;
             }
             if (snap.hasNavSettings && snap.navSettings != null)
             {
+                MapData navMapData = null;
+                if (snap.hasCourseMap && snap.courseMap != null)
+                {
+                    try { navMapData = MapData.Capture(RunningCourse.MapWithoutHurdles(snap.courseMap.Restore())); }
+                    catch { }
+                }
                 return new NavigationModel
                 {
                     method = snap.navSettings.learning,
                     hasTrainedWeights = false,
                     hasSettings = true,
-                    savedSettings = snap.navSettings
+                    savedSettings = snap.navSettings,
+                    hasSavedMap = navMapData != null,
+                    savedMap = navMapData
                 };
             }
             throw new InvalidDataException("리더보드 항목에 복원 가능한 길찾기 모델 또는 설정이 없습니다.");
@@ -944,6 +983,172 @@ public static class ModelLibrary
             if (c != 0) return c;
             return a.distance.CompareTo(b.distance);
         });
+    }
+
+    public static bool TryGetEvictedLeaderboardEntry(LeaderboardEntry candidate, out LeaderboardEntry evicted)
+    {
+        evicted = null;
+        if (candidate == null) return false;
+
+        var file = LoadLeaderboardFile();
+        var sameChar = file.entries.Where(e => e != null && e.character == candidate.character).ToList();
+        SortLeaderboard(sameChar);
+        if (sameChar.Count < MaxLeaderboardEntries) return false;
+
+        var sim = sameChar.Take(MaxLeaderboardEntries).ToList();
+        const string previewId = "__candidate_eviction_preview__";
+        sim.Add(new LeaderboardEntry
+        {
+            id = previewId,
+            character = candidate.character,
+            timeSeconds = candidate.timeSeconds,
+            collisions = candidate.collisions,
+            distance = candidate.distance
+        });
+        SortLeaderboard(sim);
+
+        int insertedIndex = sim.FindIndex(e => e.id == previewId);
+        if (insertedIndex >= 0 && insertedIndex < MaxLeaderboardEntries && sim.Count > MaxLeaderboardEntries)
+        {
+            evicted = sim[MaxLeaderboardEntries];
+            return evicted != null;
+        }
+        return false;
+    }
+
+    public static bool ExportLeaderboardEntryToLibrary(string baseName, LeaderboardEntry entry, out string summary)
+    {
+        var snapshot = entry != null ? LoadLeaderboardSnapshot(entry.id) : null;
+        return ExportLeaderboardEntryToLibrary(baseName, entry, snapshot, out summary);
+    }
+
+    public static bool ExportLeaderboardEntryToLibrary(string baseName, LeaderboardEntry entry,
+        LeaderboardSnapshot snapshot, out string summary)
+    {
+        if (entry == null)
+        {
+            summary = "따로 저장할 리더보드 기록이 없습니다.";
+            return false;
+        }
+        if (snapshot == null && !string.IsNullOrEmpty(entry.id))
+            snapshot = LoadLeaderboardSnapshot(entry.id);
+
+        string cleanBase = SanitizeName(string.IsNullOrWhiteSpace(baseName) ? entry.recordName : baseName);
+        if (string.IsNullOrEmpty(cleanBase))
+        {
+            summary = "유효한 저장 이름을 입력하세요. (특수문자 제외)";
+            return false;
+        }
+
+        var savedItems = new List<string>();
+        ContinuousMap courseMap = null;
+        if (snapshot != null && snapshot.hasCourseMap && snapshot.courseMap != null)
+        {
+            try { courseMap = snapshot.courseMap.Restore(); }
+            catch { courseMap = null; }
+        }
+        ContinuousMap navMap = courseMap != null ? RunningCourse.MapWithoutHurdles(courseMap) : null;
+
+        // 1) 걷기 모델·설정 독립 복사 (스냅샷에 없으면 해당 캐릭터 기본 추천 모델로 하위 호환 보완)
+        bool hasWalkModel = snapshot != null && snapshot.hasWalkModel && snapshot.walkModel != null &&
+                            snapshot.walkModel.Compatible(MotorTask.Walk, entry.character);
+        bool hasWalkSettings = snapshot != null && snapshot.hasWalkSettings && snapshot.walkSettings != null;
+        MotorModel walkToSave;
+        if (hasWalkModel)
+        {
+            walkToSave = JsonUtility.FromJson<MotorModel>(JsonUtility.ToJson(snapshot.walkModel));
+            if (!walkToSave.hasSettings || walkToSave.savedSettings == null)
+            {
+                walkToSave.hasSettings = true;
+                walkToSave.savedSettings = hasWalkSettings
+                    ? CloneMotorSettings(snapshot.walkSettings)
+                    : MotorSettings.Recommended(MotorTask.Walk, entry.character);
+                walkToSave.savedWalkTarget = snapshot.walkTarget.sqrMagnitude > .01f
+                    ? snapshot.walkTarget : new Vector2(5f, 8f);
+                walkToSave.savedShowAllEpisodes = snapshot.walkShowAllEpisodes;
+            }
+        }
+        else
+        {
+            walkToSave = MotorModel.CreatePreparedSnapshot(MotorTask.Walk, entry.character);
+            if (hasWalkSettings)
+            {
+                walkToSave.savedSettings = CloneMotorSettings(snapshot.walkSettings);
+                if (snapshot.walkTarget.sqrMagnitude > .01f)
+                    walkToSave.savedWalkTarget = snapshot.walkTarget;
+                walkToSave.savedShowAllEpisodes = snapshot.walkShowAllEpisodes;
+            }
+        }
+        SaveMotorModel(cleanBase, MotorTask.Walk, entry.character, walkToSave, overwrite: false, out _, SavedEntryKind.TrainedModel);
+        savedItems.Add("걷기 모델");
+
+        // 2) 점프 모델·설정 독립 복사 (스냅샷에 없으면 해당 캐릭터 기본 추천 모델로 하위 호환 보완)
+        bool hasJumpModel = snapshot != null && snapshot.hasJumpModel && snapshot.jumpModel != null &&
+                            snapshot.jumpModel.Compatible(MotorTask.Jump, entry.character);
+        bool hasJumpSettings = snapshot != null && snapshot.hasJumpSettings && snapshot.jumpSettings != null;
+        MotorModel jumpToSave;
+        if (hasJumpModel)
+        {
+            jumpToSave = JsonUtility.FromJson<MotorModel>(JsonUtility.ToJson(snapshot.jumpModel));
+            if (!jumpToSave.hasSettings || jumpToSave.savedSettings == null)
+            {
+                jumpToSave.hasSettings = true;
+                jumpToSave.savedSettings = hasJumpSettings
+                    ? CloneMotorSettings(snapshot.jumpSettings)
+                    : MotorSettings.Recommended(MotorTask.Jump, entry.character);
+                jumpToSave.savedShowAllEpisodes = snapshot.jumpShowAllEpisodes;
+            }
+        }
+        else
+        {
+            jumpToSave = MotorModel.CreatePreparedSnapshot(MotorTask.Jump, entry.character);
+            if (hasJumpSettings)
+            {
+                jumpToSave.savedSettings = CloneMotorSettings(snapshot.jumpSettings);
+                jumpToSave.savedShowAllEpisodes = snapshot.jumpShowAllEpisodes;
+            }
+        }
+        SaveMotorModel(cleanBase, MotorTask.Jump, entry.character, jumpToSave, overwrite: false, out _, SavedEntryKind.TrainedModel);
+        savedItems.Add("점프 모델");
+
+        // 3) 길찾기 AI 모델 또는 설정 독립 복사
+        bool hasNavModel = snapshot != null && snapshot.hasNavModel && snapshot.navModel != null && snapshot.navModel.HasTrainedPolicy();
+        bool hasNavSettings = snapshot != null && snapshot.hasNavSettings && snapshot.navSettings != null &&
+                              snapshot.navSettings.values != null && snapshot.navSettings.values.Length > 0;
+        if (hasNavModel)
+        {
+            var navCopy = JsonUtility.FromJson<NavigationModel>(JsonUtility.ToJson(snapshot.navModel));
+            if (!navCopy.hasSettings && hasNavSettings)
+            {
+                navCopy.hasSettings = true;
+                navCopy.savedSettings = JsonUtility.FromJson<SimulationView.NavigationPreferences>(
+                    JsonUtility.ToJson(snapshot.navSettings));
+            }
+            if (!navCopy.hasSavedMap && navMap != null)
+            {
+                navCopy.hasSavedMap = true;
+                navCopy.savedMap = MapData.Capture(navMap);
+            }
+            SaveNavigationModel(cleanBase, navCopy, navMap, overwrite: false, out _, SavedEntryKind.TrainedModel);
+            savedItems.Add("길찾기 모델");
+        }
+        else if (entry.navMode == CourseNavMode.LearnedAi && hasNavSettings)
+        {
+            var prefsCopy = JsonUtility.FromJson<SimulationView.NavigationPreferences>(
+                JsonUtility.ToJson(snapshot.navSettings));
+            SaveNavigationSettingsEntry(cleanBase, prefsCopy, null, navMap, overwrite: false, out _);
+            savedItems.Add("길찾기 설정");
+        }
+
+        // 4) 코스 맵 독립 복사
+        if (courseMap != null)
+        {
+            SaveMapEntry(cleanBase, MapOriginKind.Course, courseMap, overwrite: false, out _);
+            savedItems.Add("코스 맵");
+        }
+
+        summary = $"'{cleanBase}' 이름으로 {string.Join(" · ", savedItems)}을 내 저장소에 저장했습니다.";
+        return true;
     }
 
     public static bool SaveLeaderboardEntry(string rawName, LeaderboardEntry entry, LeaderboardSnapshot snapshot,
@@ -1313,7 +1518,24 @@ public static class ModelLibrary
         return entry;
     }
 
-    public static List<SavedMapEntry> ListSavedMaps()
+    public static bool TryLoadLeaderboardMap(string entryId, out ContinuousMap map)
+    {
+        map = null;
+        var snap = LoadLeaderboardSnapshot(entryId);
+        if (snap == null || !snap.hasCourseMap || snap.courseMap == null) return false;
+        try
+        {
+            map = snap.courseMap.Restore();
+            return map != null;
+        }
+        catch
+        {
+            map = null;
+            return false;
+        }
+    }
+
+    public static List<SavedMapEntry> ListSavedMaps(bool includeLeaderboard = false)
     {
         var idx = LoadMapIndex();
         var list = new List<SavedMapEntry>();
@@ -1340,6 +1562,61 @@ public static class ModelLibrary
 
         if (!hasNav) TryAppendLegacyMap(list, MapOriginKind.Navigation);
         if (!hasCourse) TryAppendLegacyMap(list, MapOriginKind.Course);
+
+        if (includeLeaderboard)
+        {
+            foreach (var lb in ListLeaderboard())
+            {
+                if (!TryLoadLeaderboardMap(lb.id, out var lbMap)) continue;
+                int hurdles = 0;
+                foreach (var o in lbMap.Obstacles)
+                    if (o.Kind == ObstacleKind.Hurdle) hurdles++;
+                list.Add(new SavedMapEntry
+                {
+                    id = "lb_map_" + lb.id,
+                    name = lb.recordName,
+                    origin = MapOriginKind.Leaderboard,
+                    leaderboardCharacter = lb.character,
+                    leaderboardId = lb.id,
+                    width = lbMap.Width,
+                    depth = lbMap.Depth,
+                    obstacleCount = lbMap.Obstacles.Count,
+                    hurdleCount = hurdles,
+                    savedAt = lb.savedAt,
+                    isLegacy = false
+                });
+            }
+
+            // 길찾기 AI 저장 항목에 함께 보관된 맵도 통합 목록에 포함 (삭제 보호)
+            var modelIdx = LoadIndex();
+            foreach (var m in modelIdx.entries)
+            {
+                if (m == null || m.category != ModelCategory.Navigation) continue;
+                if (!File.Exists(SafeRelativePath(m.fileName))) continue;
+                try
+                {
+                    var navBundle = LoadRelative<NavigationModel>(m.fileName);
+                    if (navBundle == null || !navBundle.TryRestoreSavedMap(out var navMap)) continue;
+                    int hurdles = 0;
+                    foreach (var o in navMap.Obstacles)
+                        if (o.Kind == ObstacleKind.Hurdle) hurdles++;
+                    list.Add(new SavedMapEntry
+                    {
+                        id = "nav_map_" + m.id,
+                        name = m.name,
+                        origin = MapOriginKind.NavigationModel,
+                        sourceModelFileName = m.fileName,
+                        width = navMap.Width,
+                        depth = navMap.Depth,
+                        obstacleCount = navMap.Obstacles.Count,
+                        hurdleCount = hurdles,
+                        savedAt = m.savedAt,
+                        isLegacy = false
+                    });
+                }
+                catch { }
+            }
+        }
         return list;
     }
 
@@ -1375,6 +1652,17 @@ public static class ModelLibrary
     public static ContinuousMap LoadSavedMap(SavedMapEntry entry)
     {
         if (entry == null) throw new InvalidDataException("선택된 맵이 없습니다.");
+        if (entry.IsLeaderboard)
+        {
+            if (TryLoadLeaderboardMap(entry.leaderboardId, out var lbMap)) return lbMap;
+            throw new InvalidDataException("해당 리더보드 기록에는 저장된 코스 맵이 없습니다.");
+        }
+        if (entry.IsNavigationModelMap)
+        {
+            var navBundle = LoadRelative<NavigationModel>(entry.sourceModelFileName);
+            if (navBundle != null && navBundle.TryRestoreSavedMap(out var navMap)) return navMap;
+            throw new InvalidDataException("해당 길찾기 저장 항목에는 복원 가능한 맵이 없습니다.");
+        }
         var data = LoadRelative<MapData>(entry.fileName);
         if (data == null) throw new InvalidDataException("저장된 맵 파일을 읽을 수 없습니다.");
         return data.Restore();
@@ -1382,7 +1670,7 @@ public static class ModelLibrary
 
     public static bool DeleteSavedMapEntry(SavedMapEntry entry)
     {
-        if (entry == null) return false;
+        if (entry == null || entry.IsReadOnlySource) return false;
         DeleteRelative(entry.fileName);
         if (!entry.isLegacy)
         {

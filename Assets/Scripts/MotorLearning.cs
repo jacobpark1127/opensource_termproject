@@ -92,6 +92,38 @@ public sealed class MotorModel
     public static string EnvironmentFor(MotorTask task, CharacterKind character) =>
         (task == MotorTask.Walk ? "walk-run-floor-" : "jump-hurdle-018-") +
         (character == CharacterKind.Human ? "human-v1" : "technyong-v1");
+
+    /// <summary>
+    /// 기본 추천 버전(MotorSource.Prepared) 주행과 동일하게 동작하는 유효한 MotorModel 스냅샷과 추천 설정을 생성한다.
+    /// </summary>
+    public static MotorModel CreatePreparedSnapshot(MotorTask task, CharacterKind character)
+    {
+        var recSettings = MotorSettings.Recommended(task, character);
+        recSettings.initial = MotorPolicy.CreateRecommendedParameters(task, character);
+        var defaultTarget = new Vector2(5f, 8f);
+        return new MotorModel
+        {
+            version = 3,
+            technique = "paired-es-gait-v3",
+            character = character,
+            rig = MotorRig.LayoutFor(character),
+            environment = EnvironmentFor(task, character),
+            fixedStep = MotorStage.StepSeconds,
+            trainingStart = Vector2.zero,
+            trainingGoal = task == MotorTask.Walk ? defaultTarget : Vector2.zero,
+            maxEpisodeTicks = recSettings.steps,
+            task = task,
+            observations = MotorPolicy.Features,
+            actions = MotorPolicy.Outputs,
+            completedPairs = 1,
+            weights = new float[MotorPolicy.Parameters],
+            hasTrainedWeights = true,
+            hasSettings = true,
+            savedSettings = recSettings,
+            savedWalkTarget = defaultTarget,
+            savedShowAllEpisodes = false
+        };
+    }
 }
 
 public sealed class MotorPolicy

@@ -315,6 +315,8 @@ public sealed partial class SimulationApp
         latestNavigation.hasSettings = true;
         latestNavigation.savedSettings = view.CaptureNavigationSettings();
         latestNavigation.savedSettings.usesLearning = true;
+        latestNavigation.hasSavedMap = true;
+        latestNavigation.savedMap = MapData.Capture(Map);
         latestTrainedNavMap = MapData.Capture(Map).Restore();
         latestTrainedNavVersion++;
     }
@@ -409,7 +411,20 @@ public sealed partial class SimulationApp
         try
         {
             var bundle = ModelLibrary.LoadNavigationBundle(entry);
-            // 1) 저장된 설정 전체 복원 + AI 학습 탭 및 해당 알고리즘 자동 선택
+
+            // 1) 함께 저장된 길찾기 맵이 있으면 먼저 복원 (구버전 항목은 현재 맵 유지)
+            bool restoredMap = false;
+            string mapInfo = "";
+            if (bundle.TryRestoreSavedMap(out var savedNavMap))
+            {
+                var navMap = RunningCourse.MapWithoutHurdles(savedNavMap);
+                ReplaceMap(navMap, $"'{entry.name}'에 저장된 맵({navMap.Width}×{navMap.Depth})을 복원했습니다.");
+                latestTrainedNavMap = MapData.Capture(navMap).Restore();
+                restoredMap = true;
+                mapInfo = $"맵({navMap.Width}×{navMap.Depth})과 ";
+            }
+
+            // 2) 저장된 설정 전체 복원 + AI 학습 탭 및 해당 알고리즘 자동 선택
             if (bundle.HasValidSettings())
             {
                 var prefs = bundle.savedSettings;
@@ -421,7 +436,7 @@ public sealed partial class SimulationApp
                 view.UseLearningMethod(bundle.method);
             }
 
-            // 2) 학습된 모델 가중치가 포함된 경우 현재 화면에 즉시 연결
+            // 3) 학습된 모델 가중치가 포함된 경우 현재 화면에 즉시 연결
             if (bundle.HasTrainedPolicy())
             {
                 latestNavigation = bundle;
@@ -442,11 +457,13 @@ public sealed partial class SimulationApp
                 {
                     // 다른 맵 Q-learning 등 즉시 CreatePolicy가 불가해도 모델과 설정은 연결 유지
                 }
-                message = $"'{entry.name}' ({SimulationView.LearningNames[(int)bundle.method]}) 모델과 설정을 불러왔습니다. '시연 실행'으로 바로 확인할 수 있습니다.";
+                message = $"'{entry.name}' ({SimulationView.LearningNames[(int)bundle.method]})의 {mapInfo}모델·설정을 불러왔습니다. '시연 실행'으로 바로 확인할 수 있습니다.";
             }
             else
             {
-                message = $"'{entry.name}' ({SimulationView.LearningNames[(int)bundle.method]}) 설정을 불러왔습니다. '학습 시작'으로 학습을 진행하세요.";
+                message = restoredMap
+                    ? $"'{entry.name}' ({SimulationView.LearningNames[(int)bundle.method]})의 {mapInfo}설정을 불러왔습니다. '학습 시작'으로 학습을 진행하세요."
+                    : $"'{entry.name}' ({SimulationView.LearningNames[(int)bundle.method]}) 설정을 불러왔습니다. '학습 시작'으로 학습을 진행하세요.";
             }
 
             view.SettingsStatus(message);
@@ -468,7 +485,36 @@ public sealed partial class SimulationApp
             var model = ModelLibrary.LoadNavigationModel(entry);
             latestNavigation = model;
             selectedNavigationModelName = entry.name;
-            message = $"'{entry.name}' 길찾기 AI 모델을 최종 코스에 선택했습니다.";
+            string mapNote = "";
+            if (model.TryRestoreSavedMap(out var savedNavMap))
+            {
+                latestTrainedNavMap = MapData.Capture(savedNavMap).Restore();
+                string openSavedKey = RunningCourse.MapWithoutHurdles(savedNavMap).MapKey();
+                string curOpenKey = motor != null && motor.CurrentCourseMap != null
+                    ? RunningCourse.MapWithoutHurdles(motor.CurrentCourseMap).MapKey()
+                    : "";
+                string c1OpenKey = RunningCourse.MapWithoutHurdles(RunningCourse.CreateMap(0)).MapKey();
+                string c2OpenKey = RunningCourse.MapWithoutHurdles(RunningCourse.CreateMap(1)).MapKey();
+
+                if (openSavedKey != curOpenKey)
+                {
+                    if (openSavedKey == c1OpenKey)
+                    {
+                        motor?.LoadRecommendedCourse(0);
+                        mapNote = " 저장된 길찾기 맵과 일치하는 추천 코스 1(허들 포함)로 자동 맞췄습니다.";
+                    }
+                    else if (openSavedKey == c2OpenKey)
+                    {
+                        motor?.LoadRecommendedCourse(1);
+                        mapNote = " 저장된 길찾기 맵과 일치하는 추천 코스 2(허들 포함)로 자동 맞췄습니다.";
+                    }
+                    else
+                    {
+                        mapNote = " 현재 코스 맵과 구조가 다릅니다. '코스 맵 편집 → 코스 맵 불러오기'에서 해당 맵을 맞춰 사용할 수 있습니다.";
+                    }
+                }
+            }
+            message = $"'{entry.name}' 길찾기 AI 모델을 최종 코스에 선택했습니다.{mapNote}";
             view.MotorStatus(message, "");
             view.RefreshSelectedModelLabels();
             return true;
@@ -496,7 +542,7 @@ public sealed partial class SimulationApp
                 view.SetMotorPlayback(snap.walkShowAllEpisodes);
                 view.SetWalkTarget(snap.walkTarget);
             }
-            if (snap != null && snap.hasWalkModel && snap.walkModel != null)
+            if (entry.walkSource == MotorSource.Learned && snap != null && snap.hasWalkModel && snap.walkModel != null)
             {
                 motor.ApplyModelSnapshot(MotorTask.Walk, entry.character, snap.walkModel, $"{entry.recordName} (걷기)");
                 view.SetMotorDemoSource(MotorSource.Learned);
@@ -519,7 +565,7 @@ public sealed partial class SimulationApp
                 view.ApplyMotorSettings(snap.jumpSettings);
                 view.SetMotorPlayback(snap.jumpShowAllEpisodes);
             }
-            if (snap != null && snap.hasJumpModel && snap.jumpModel != null)
+            if (entry.jumpSource == MotorSource.Learned && snap != null && snap.hasJumpModel && snap.jumpModel != null)
             {
                 motor.ApplyModelSnapshot(MotorTask.Jump, entry.character, snap.jumpModel, $"{entry.recordName} (점프)");
                 view.SetMotorDemoSource(MotorSource.Learned);
@@ -533,10 +579,18 @@ public sealed partial class SimulationApp
             return prepMsg;
         }
 
-        // 3) 길찾기 화면 열려 있음 (현재 길찾기 화면에 즉시 적용)
+        // 3) 길찾기 화면 열려 있음 (현재 길찾기 화면에 즉시 적용: 코스 맵 허들 제외 + 모델/설정)
         if (!motor.Active && world != null && world.gameObject.activeSelf)
         {
             if (!editing) BackToSettings();
+            bool restoredMap = false;
+            if (ModelLibrary.TryLoadLeaderboardMap(entry.id, out var lbCourseMap))
+            {
+                ReplaceMap(RunningCourse.MapWithoutHurdles(lbCourseMap),
+                    $"'{entry.recordName}'의 코스 맵(허들 제외)을 길찾기 맵으로 불러왔습니다.");
+                restoredMap = true;
+            }
+            string mapNote = restoredMap ? "코스 맵(허들 제외)과 " : "";
             if (snap != null && snap.hasNavSettings && snap.navSettings != null)
             {
                 var prefs = snap.navSettings;
@@ -550,21 +604,25 @@ public sealed partial class SimulationApp
                 view.UseLearningMethod(snap.navModel.method);
                 view.SetNavDemoSource(MotorSource.Learned);
                 view.RefreshSelectedModelLabels();
-                string msg = $"'{entry.recordName}'의 길찾기 AI 모델과 설정을 불러왔습니다. '시연 실행'으로 바로 확인할 수 있습니다.";
+                string msg = $"'{entry.recordName}'의 {mapNote}길찾기 AI 모델과 설정을 불러왔습니다. '시연 실행'으로 바로 확인할 수 있습니다.";
                 view.SettingsStatus(msg);
                 return msg;
             }
             if (entry.navMode == CourseNavMode.Classical)
             {
                 view.SelectNavigationSearch(entry.courseSearch);
-                string msg = $"'{entry.recordName}' 기록은 일반 탐색({SimulationView.SearchNames[(int)entry.courseSearch]})을 사용했습니다. 해당 탐색 방식으로 전환했습니다.";
+                string msg = restoredMap
+                    ? $"'{entry.recordName}'의 코스 맵(허들 제외)을 불러오고 일반 탐색({SimulationView.SearchNames[(int)entry.courseSearch]})으로 전환했습니다."
+                    : $"'{entry.recordName}' 기록은 일반 탐색({SimulationView.SearchNames[(int)entry.courseSearch]})을 사용했습니다. 해당 탐색 방식으로 전환했습니다.";
                 view.SettingsStatus(msg);
                 return msg;
             }
             view.UseLearningMethod(entry.courseRecommendedAi);
             view.SetNavDemoSource(MotorSource.Prepared);
             view.RefreshSelectedModelLabels();
-            string recMsg = $"'{entry.recordName}' 기록은 추천 AI({SimulationView.LearningNames[(int)entry.courseRecommendedAi]})를 사용했습니다. 해당 알고리즘으로 전환했습니다.";
+            string recMsg = restoredMap
+                ? $"'{entry.recordName}'의 코스 맵(허들 제외)을 불러오고 추천 AI({SimulationView.LearningNames[(int)entry.courseRecommendedAi]})로 전환했습니다."
+                : $"'{entry.recordName}' 기록은 추천 AI({SimulationView.LearningNames[(int)entry.courseRecommendedAi]})를 사용했습니다. 해당 알고리즘으로 전환했습니다.";
             view.SettingsStatus(recMsg);
             return recMsg;
         }
@@ -606,13 +664,28 @@ public sealed partial class SimulationApp
             view.SetCourseSearch(entry.courseSearch);
         }
 
-        // 추천 코스 1/2 기록이면 해당 코스로 자동 일치
-        if (entry.courseName.Contains("추천 코스 1")) motor.LoadRecommendedCourse(0);
-        else if (entry.courseName.Contains("추천 코스 2")) motor.LoadRecommendedCourse(1);
+        if (snap != null && snap.courseTimeLimit >= MotorSimulation.MinCourseTimeLimit &&
+            snap.courseTimeLimit <= MotorSimulation.MaxCourseTimeLimit)
+        {
+            view.SetCourseTimeLimit(snap.courseTimeLimit);
+        }
+
+        string doneMsg;
+        if (ModelLibrary.TryLoadLeaderboardMap(entry.id, out var savedCourseMap))
+        {
+            doneMsg = $"리더보드 기록 '{entry.recordName}'의 코스 맵({savedCourseMap.Width}×{savedCourseMap.Depth})과 모델 조합을 불러왔습니다. '최종 달리기 실행'으로 확인하세요.";
+            motor.ApplyLeaderboardCourseMap(savedCourseMap, doneMsg);
+        }
+        else
+        {
+            // 구버전 스냅샷(맵 미포함) 하위 호환: 추천 코스 1/2 자동 일치
+            if (entry.courseName.Contains("추천 코스 1")) motor.LoadRecommendedCourse(0);
+            else if (entry.courseName.Contains("추천 코스 2")) motor.LoadRecommendedCourse(1);
+            doneMsg = $"'{entry.recordName}' 조합({entry.courseName})을 불러왔습니다. '최종 달리기 실행'으로 확인하세요.";
+            view.MotorStatus(doneMsg, "");
+        }
 
         view.RefreshSelectedModelLabels();
-        string doneMsg = $"'{entry.recordName}' 조합({entry.courseName})을 불러왔습니다. '최종 달리기 실행'으로 확인하세요.";
-        view.MotorStatus(doneMsg, "");
         return doneMsg;
     }
 }

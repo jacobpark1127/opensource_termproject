@@ -104,6 +104,24 @@ public sealed class NavigationModel
     public bool hasTrainedWeights = true;
     public bool hasSettings;
     public SimulationView.NavigationPreferences savedSettings;
+    public bool hasSavedMap;
+    public MapData savedMap;
+
+    public bool TryRestoreSavedMap(out ContinuousMap map)
+    {
+        map = null;
+        if (!hasSavedMap || savedMap == null) return false;
+        try
+        {
+            map = savedMap.Restore();
+            return map != null;
+        }
+        catch
+        {
+            map = null;
+            return false;
+        }
+    }
 
     public static NavigationModel Capture(LearningPolicy policy, LearningMethod method, ContinuousMap map,
         int maxSteps, bool legacy = false, bool onlyCardinal = false)

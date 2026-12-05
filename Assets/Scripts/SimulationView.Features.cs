@@ -60,12 +60,17 @@ public readonly struct TrainingResultSummary
     public readonly string EarlyStopReason;
     public readonly bool CanContinue;
     public readonly int ContinueEpisodes;
+    public readonly bool IsDemoOnly;
+    public readonly string DemoModelLabel;
+    public readonly bool DemoHurdleContact;
+    public readonly bool DemoLanded;
 
     public TrainingResultSummary(MotorTask task, bool demoSuccess, string demoOutcome,
         int completedEpisodes, int targetEpisodes, int successEpisodes, int policyUpdates, string characterName,
         float demoTimeSeconds, float demoDistance, float demoPeakHeight, int demoCollisions,
         bool demoFell, bool canSave, bool alreadySaved, string saveFileName,
-        bool earlyStopped = false, string earlyStopReason = "", bool canContinue = false, int continueEpisodes = 0)
+        bool earlyStopped = false, string earlyStopReason = "", bool canContinue = false, int continueEpisodes = 0,
+        bool isDemoOnly = false, string demoModelLabel = "", bool demoHurdleContact = false, bool demoLanded = false)
     {
         Task = task;
         DemoSuccess = demoSuccess;
@@ -87,6 +92,10 @@ public readonly struct TrainingResultSummary
         EarlyStopReason = earlyStopReason ?? "";
         CanContinue = canContinue;
         ContinueEpisodes = continueEpisodes;
+        IsDemoOnly = isDemoOnly;
+        DemoModelLabel = demoModelLabel ?? "";
+        DemoHurdleContact = demoHurdleContact;
+        DemoLanded = demoLanded;
     }
 }
 
@@ -113,12 +122,15 @@ public readonly struct NavigationResultSummary
     public readonly string EarlyStopReason;
     public readonly bool CanContinue;
     public readonly int ContinueEpisodes;
+    public readonly bool IsDemoOnly;
+    public readonly string DemoModelLabel;
 
     public NavigationResultSummary(bool isLearning, string methodName, bool reached, float distance,
         int moves, double movementSeconds, string motionSummary, int completedEpisodes, int targetEpisodes,
         bool hasSuccessRate, float recentSuccessRate, double? trainingSeconds, bool loadedModel,
         double? searchMilliseconds, int? expandedNodes, bool canSave, bool alreadySaved,
-        bool earlyStopped = false, string earlyStopReason = "", bool canContinue = false, int continueEpisodes = 0)
+        bool earlyStopped = false, string earlyStopReason = "", bool canContinue = false, int continueEpisodes = 0,
+        bool isDemoOnly = false, string demoModelLabel = "")
     {
         IsLearning = isLearning;
         MethodName = methodName;
@@ -126,7 +138,7 @@ public readonly struct NavigationResultSummary
         Distance = distance;
         Moves = moves;
         MovementSeconds = movementSeconds;
-        MotionSummary = motionSummary;
+        MotionSummary = motionSummary ?? "";
         CompletedEpisodes = completedEpisodes;
         TargetEpisodes = targetEpisodes;
         HasSuccessRate = hasSuccessRate;
@@ -141,6 +153,8 @@ public readonly struct NavigationResultSummary
         EarlyStopReason = earlyStopReason ?? "";
         CanContinue = canContinue;
         ContinueEpisodes = continueEpisodes;
+        IsDemoOnly = isDemoOnly;
+        DemoModelLabel = demoModelLabel ?? "";
     }
 }
 
@@ -161,9 +175,10 @@ public sealed partial class SimulationView
     Image trainResTopBar, trainResBorder, trainResBadgeBg;
     Image navResTopBar, navResBorder, navResBadgeBg;
     Text courseResTitle, courseResSubtitle, courseResReason, courseResStats;
-    Text trainResTitle, trainResBadge, trainResTrainStats, trainResDemoStats, trainResNote;
+    Text trainResTitle, trainResBadge, trainResTrainHeading, trainResTrainStats, trainResDemoHeading, trainResDemoStats, trainResNote;
     Text navResTitle, navResBadge, navResCommonStats, navResDetailHeading, navResDetailStats, navResNote;
-    Text motorRandomHeader, motorRandomInHid, motorRandomHidBias, motorRandomHidOut, motorRandomOutBias;
+    Text motorRandomHeader;
+    InputField motorRandomTextField;
     Button courseResRetryBtn, courseResSettingsBtn, courseResMenuBtn;
     Button trainResSaveBtn, trainResReplayBtn, trainResCloseBtn, trainResContinueBtn, trainResNextBtn;
     Button navResSaveBtn, navResReplayBtn, navResCloseBtn, navResContinueBtn, navResNextBtn;
@@ -190,6 +205,7 @@ public sealed partial class SimulationView
     public bool ModalOpen => (modal != null && modal.gameObject.activeSelf) ||
                              (nameInputModal != null && nameInputModal.gameObject.activeSelf) ||
                              (modelListModal != null && modelListModal.gameObject.activeSelf) ||
+                             (dataResetModal != null && dataResetModal.gameObject.activeSelf) ||
                              (characterSelectOverlayMode && characterSelect != null && characterSelect.gameObject.activeSelf) ||
                              (courseResultModal != null && courseResultModal.gameObject.activeSelf) ||
                              (trainingResultModal != null && trainingResultModal.gameObject.activeSelf) ||
@@ -244,7 +260,9 @@ public sealed partial class SimulationView
         MakeButton(card, "점프 학습", () => app.OpenMotor(MotorTask.Jump), true, 44);
         MakeButton(card, "최종 장애물 달리기", () => app.OpenMotor(MotorTask.Walk, true), true, 44);
         UiKit.AddSpacer(card, 2);
-        MakeButton(card, "시작 화면", app.OpenHome, false, 38);
+        var resetDataBtn = MakeButton(card, "저장 데이터 초기화", OpenDataResetModal, false, 36, fontSizeOverride: 13);
+        UiKit.StyleButton(resetDataBtn, false, customBase: new Color(.25f, .16f, .18f, 1f));
+        MakeButton(card, "시작 화면", app.OpenHome, false, 36);
         menu.gameObject.SetActive(false);
 
         // ===== 물리 시뮬레이션 패널 (걷기 학습 / 점프 학습 / 최종 장애물 달리기) =====
@@ -284,6 +302,7 @@ public sealed partial class SimulationView
         {
             PickingWalkingGoal = !PickingWalkingGoal;
             Caption(pickGoal, PickingWalkingGoal ? "목적지 선택 취소" : "맵에서 걷기 목적지 선택");
+            UpdateControlsGuide(motorPanel.gameObject.activeSelf, PickingWalkingGoal);
         });
 
         var trainBlock = SectionBlock(motorPractice, "Unity 물리 학습 설정");
@@ -320,8 +339,13 @@ public sealed partial class SimulationView
         motorRandomGroup = Group(initBlock, "Motor random parameters");
         motorRandomToggleBtn = MakeButton(motorRandomGroup, "설정된 무작위 초기값 보기", ToggleMotorRandomPreview, false, 30);
         Label(motorRandomGroup, "'무작위'를 다시 누르면 새 값이 생성되며, 학습 시작 시 이 값이 그대로 적용됩니다.", 11, 0, muted);
-        motorRandomPreviewBox = CreateRandomPreviewBox(motorRandomGroup, "MotorRandomPreviewBox", 168f,
-            out motorRandomHeader, out motorRandomInHid, out motorRandomHidBias, out motorRandomHidOut, out motorRandomOutBias);
+        motorRandomPreviewBox = CreateRandomPreviewBox(motorRandomGroup, "MotorRandomPreviewBox", 176f,
+            out motorRandomHeader, out motorRandomTextField, () =>
+            {
+                if (motorRandomParameters == null) return;
+                GUIUtility.systemCopyBuffer = MotorPolicy.FormatFlat(motorRandomParameters);
+                MotorStatus($"무작위 신경망 초기값 {motorRandomParameters.Length}개를 클립보드에 복사했습니다.", "");
+            });
 
         motorManual = Group(initBlock, "Motor initial parameters");
         Label(motorManual, $"{MotorPolicy.Parameters}개 입력 (쉼표·공백 구분, 각 -10~10)\n입력 가중치 → 은닉 편향 → 출력 가중치 → 출력 편향", 12, 0, muted);
@@ -731,10 +755,10 @@ public sealed partial class SimulationView
         UiKit.AddBorder(summaryCard, UiKit.CardBorder);
         Vertical(summaryCard, 8, 16);
 
-        Label(summaryCard, "학습 요약", 13, 18, ink, TextAnchor.MiddleLeft, bold: true);
+        trainResTrainHeading = Label(summaryCard, "학습 요약", 13, 18, ink, TextAnchor.MiddleLeft, bold: true);
         trainResTrainStats = Label(summaryCard, "", 13, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.4f);
         UiKit.AddDivider(summaryCard);
-        Label(summaryCard, "최종 모델 시연 기록", 13, 18, ink, TextAnchor.MiddleLeft, bold: true);
+        trainResDemoHeading = Label(summaryCard, "최종 모델 시연 기록", 13, 18, ink, TextAnchor.MiddleLeft, bold: true);
         trainResDemoStats = Label(summaryCard, "", 13, 0, ink, TextAnchor.UpperLeft, lineSpacing: 1.4f);
 
         trainResNote = Label(trainResCard, "", 13, 0, muted, TextAnchor.MiddleCenter, lineSpacing: 1.3f);
@@ -800,12 +824,68 @@ public sealed partial class SimulationView
     {
         tooltip?.Hide();
         trainingResultTask = summary.Task;
-        Color tone = summary.DemoSuccess ? UiKit.Success : UiKit.Warning;
+        Color tone = summary.DemoSuccess ? UiKit.Success : (summary.IsDemoOnly ? UiKit.Danger : UiKit.Warning);
         trainResTopBar.color = tone;
         trainResBorder.color = new Color(tone.r, tone.g, tone.b, .65f);
 
-        bool stopped = summary.DemoOutcome == "중지";
         string taskLabel = summary.Task == MotorTask.Walk ? "걷기" : "점프";
+        if (summary.IsDemoOnly)
+        {
+            trainResTitle.text = $"{taskLabel} 시연 완료";
+            trainResTitle.color = ink;
+
+            trainResBadgeBg.color = new Color(tone.r, tone.g, tone.b, .20f);
+            trainResBadge.text = summary.DemoSuccess
+                ? $"{taskLabel} 시연 성공"
+                : $"시연 실패 ({summary.DemoOutcome})";
+            trainResBadge.color = summary.DemoSuccess ? new Color(.56f, .90f, .73f) : new Color(.96f, .64f, .62f);
+
+            trainResTrainHeading.text = "시연 정보";
+            trainResTrainStats.text =
+                $"사용 버전 / 모델: {summary.DemoModelLabel}\n" +
+                $"캐릭터 모델: {summary.CharacterName}";
+
+            trainResDemoHeading.text = "시연 결과";
+            if (summary.Task == MotorTask.Jump)
+            {
+                trainResDemoStats.text =
+                    $"시연 결과: {(summary.DemoSuccess ? "성공" : $"실패 ({summary.DemoOutcome})")}    |    소요 시간: {summary.DemoTimeSeconds:F2}초\n" +
+                    $"허들 접촉: {(summary.DemoHurdleContact ? "접촉" : "없음")}    |    착지: {(summary.DemoLanded ? "성공" : "실패")}\n" +
+                    $"최고 몸통 높이: {summary.DemoPeakHeight:F2}m    |    넘어짐: {(summary.DemoFell ? "예" : "아니오")}";
+            }
+            else
+            {
+                trainResDemoStats.text =
+                    $"시연 결과: {(summary.DemoSuccess ? "목적지 도착 성공" : $"실패 ({summary.DemoOutcome})")}    |    소요 시간: {summary.DemoTimeSeconds:F2}초\n" +
+                    $"이동 거리: {summary.DemoDistance:F2}단위    |    넘어짐: {(summary.DemoFell ? "예" : "아니오")}\n" +
+                    $"장애물 충돌: {summary.DemoCollisions}회";
+            }
+
+            trainResNote.text = summary.DemoSuccess
+                ? "설정한 버전으로 시연이 정상 완료되었습니다. 다시 시연하거나 다음 단계로 이동할 수 있습니다."
+                : "설정을 조정하거나 직접 학습한 모델로 다시 시연해 보세요.";
+            trainResNote.color = muted;
+
+            trainResSaveBtn.gameObject.SetActive(false);
+            trainResContinueBtn.gameObject.SetActive(false);
+            trainResReplayBtn.interactable = true;
+            UiKit.StyleButton(trainResReplayBtn, false);
+
+            Caption(trainResNextBtn, summary.Task == MotorTask.Walk
+                ? "길찾기 학습 및 알고리즘으로 가기"
+                : "최종 장애물 달리기로 가기");
+            UiKit.StyleButton(trainResNextBtn, true);
+
+            SyncLayerOrder();
+            OpenCard(trainingResultModal);
+            return;
+        }
+
+        trainResSaveBtn.gameObject.SetActive(true);
+        trainResTrainHeading.text = "학습 요약";
+        trainResDemoHeading.text = "최종 모델 시연 기록";
+
+        bool stopped = summary.DemoOutcome == "중지";
         trainResTitle.text = $"{taskLabel} 학습 {(stopped ? "중지" : summary.EarlyStopped ? "조기 종료" : "완료")}";
         trainResTitle.color = ink;
 
@@ -986,9 +1066,11 @@ public sealed partial class SimulationView
         navResTopBar.color = tone;
         navResBorder.color = new Color(tone.r, tone.g, tone.b, .65f);
 
-        navResTitle.text = summary.IsLearning
-            ? (summary.EarlyStopped ? $"{summary.MethodName} 길찾기 조기 종료" : $"{summary.MethodName} 길찾기 완료")
-            : $"{summary.MethodName} 탐색 완료";
+        navResTitle.text = summary.IsDemoOnly
+            ? (summary.IsLearning ? "길찾기 AI 시연 완료" : $"{summary.MethodName} 탐색 시연 완료")
+            : (summary.IsLearning
+                ? (summary.EarlyStopped ? $"{summary.MethodName} 길찾기 조기 종료" : $"{summary.MethodName} 길찾기 완료")
+                : $"{summary.MethodName} 탐색 완료");
         navResTitle.color = ink;
 
         navResBadgeBg.color = new Color(tone.r, tone.g, tone.b, .20f);
@@ -1000,7 +1082,30 @@ public sealed partial class SimulationView
             $"목적지 도착: {(summary.Reached ? "성공" : "실패")}    |    이동 거리: {summary.Distance:F2}단위\n" +
             $"실제 이동 횟수: {summary.Moves}회    |    시연 시간: {summary.MovementSeconds:F2}초{motionLine}";
 
-        if (summary.IsLearning)
+        if (summary.IsDemoOnly)
+        {
+            navResDetailHeading.text = "시연 정보";
+            if (summary.IsLearning)
+            {
+                navResDetailStats.text = $"사용 방식 / 모델: {summary.DemoModelLabel}";
+                navResNote.text = summary.Reached
+                    ? "선택한 길찾기 AI 버전으로 시연이 완료되었습니다."
+                    : "현재 맵에서 목적지에 도달하지 못했습니다. 설정을 조정하거나 다시 학습해 보세요.";
+            }
+            else
+            {
+                string msTxt = summary.SearchMilliseconds.HasValue ? $"{summary.SearchMilliseconds.Value:F3} ms" : "-";
+                string nodeTxt = summary.ExpandedNodes.HasValue ? $"{summary.ExpandedNodes.Value}개" : "-";
+                navResDetailStats.text = $"사용 방식: {summary.DemoModelLabel}\n경로 탐색 시간: {msTxt}    |    탐색 노드 수: {nodeTxt}";
+                navResNote.text = summary.Reached
+                    ? "가시성 그래프 탐색으로 계산된 경로 시연이 완료되었습니다."
+                    : "현재 맵 배치에서는 출발지에서 목적지까지 통과 가능한 경로가 없습니다.";
+            }
+            navResNote.color = muted;
+            navResSaveBtn.gameObject.SetActive(false);
+            UiKit.StyleButton(navResReplayBtn, false);
+        }
+        else if (summary.IsLearning)
         {
             navResDetailHeading.text = "AI 학습 요약";
             if (summary.LoadedModel)
@@ -1160,6 +1265,7 @@ public sealed partial class SimulationView
         HideNavigationResultModal();
         if (nameInputModal != null) nameInputModal.gameObject.SetActive(false);
         if (modelListModal != null) modelListModal.gameObject.SetActive(false);
+        if (dataResetModal != null) dataResetModal.gameObject.SetActive(false);
         characterSelectOverlayMode = false;
         characterSelectLocked = false;
         bool showCharSelect = active == characterSelect;
@@ -1176,6 +1282,7 @@ public sealed partial class SimulationView
         run.gameObject.SetActive(active == run);
         motorPanel.gameObject.SetActive(active == motorPanel);
         cameraToolbar.gameObject.SetActive(showCamera);
+        UpdateControlsGuide(showCamera, active == settings && EditingMap);
         if (!showCamera) UpdateTrainingHud(false, "", "", 0f);
 
         bool allowTrophy = active != home && !showCharSelect;
@@ -1250,6 +1357,7 @@ public sealed partial class SimulationView
         motorCourse.gameObject.SetActive(isMotorCourse && !editMap);
         motorCourseEditor.gameObject.SetActive(isMotorCourse && editMap);
         Paint(courseTabs, editMap ? 1 : 0);
+        UpdateControlsGuide(motorPanel.gameObject.activeSelf, isMotorCourse && editMap);
         if (editMap && isMotorCourse)
             MotorStatus(MotorSimulation.CourseEditAiWarning, "");
         RebuildLayout(motorScrollContent);
@@ -1388,12 +1496,13 @@ public sealed partial class SimulationView
 
     void RefreshMotorRandomPreview()
     {
-        if (motorRandomParameters == null || motorRandomHeader == null) return;
+        if (motorRandomParameters == null || motorRandomHeader == null || motorRandomTextField == null) return;
         motorRandomHeader.text = $"생성된 무작위 초기값 ({MotorPolicy.Parameters}개 · #{motorRandomGeneration})";
-        motorRandomInHid.text = MotorPolicy.FormatSection(motorRandomParameters, 0, MotorPolicy.HiddenBias);
-        motorRandomHidBias.text = MotorPolicy.FormatSection(motorRandomParameters, MotorPolicy.HiddenBias, MotorPolicy.Hidden);
-        motorRandomHidOut.text = MotorPolicy.FormatSection(motorRandomParameters, MotorPolicy.OutputWeights, MotorPolicy.Hidden * MotorPolicy.Outputs);
-        motorRandomOutBias.text = MotorPolicy.FormatSection(motorRandomParameters, MotorPolicy.OutputBias, MotorPolicy.Outputs);
+        motorRandomTextField.text =
+            $"[입력→은닉 가중치]\n{MotorPolicy.FormatSection(motorRandomParameters, 0, MotorPolicy.HiddenBias)}\n\n" +
+            $"[은닉 편향]\n{MotorPolicy.FormatSection(motorRandomParameters, MotorPolicy.HiddenBias, MotorPolicy.Hidden)}\n\n" +
+            $"[은닉→출력 가중치]\n{MotorPolicy.FormatSection(motorRandomParameters, MotorPolicy.OutputWeights, MotorPolicy.Hidden * MotorPolicy.Outputs)}\n\n" +
+            $"[출력 편향]\n{MotorPolicy.FormatSection(motorRandomParameters, MotorPolicy.OutputBias, MotorPolicy.Outputs)}";
         if (motorRandomExpanded && motorRandomPreviewBox.gameObject.activeInHierarchy)
             RebuildPreviewScroll(motorRandomPreviewBox);
     }
@@ -1510,12 +1619,12 @@ public sealed partial class SimulationView
     static readonly string[] NavigationFields =
         { "goal", "collision", "move", "episodes", "steps", "rate", "epsilon", "minimum", "decay", "speed" };
     Button[] navigationDrive;
-    Button navRecommendBtn;
+    Button navSaveSettingsBtn, navRecommendBtn;
 
     void BuildNavigationSettingsActions(RectTransform panel, SimulationApp app)
     {
         var files = Row(panel, 6);
-        MakeButton(files, "설정 저장", app.SaveNavigationSettings);
+        navSaveSettingsBtn = MakeButton(files, "설정 저장", app.SaveNavigationSettings);
         MakeButton(files, "설정 불러오기", app.LoadNavigationSettings);
         navRecommendBtn = MakeButton(panel, "추천값 불러오기", () =>
         {
@@ -1543,7 +1652,7 @@ public sealed partial class SimulationView
         var rec = LearningSettings.Recommended(Learning);
         navPresets[(int)Learning] = rec;
         LoadNavPreset(rec);
-        Set("speed", 3f);
+        SetSpeedInput(3f);
         if (Learning != LearningMethod.QLearning)
         {
             Parameters.text = QNetwork.FormatFlat(QNetwork.CreateRecommendedParameters(Learning));
@@ -1565,7 +1674,9 @@ public sealed partial class SimulationView
         usesLearning = UsesLearning, manual = Manual, showAllEpisodes = NavigationFullPlayback,
         disableEarlyStopping = !NavigationEarlyStopping,
         learning = Learning, search = Search, drive = NavigationDrive,
-        values = NavigationFields.Select(Value).ToArray(), parameters = Parameters.text
+        values = NavigationFields.Select(Value).ToArray(),
+        parameters = Manual ? Parameters.text
+            : (Learning != LearningMethod.QLearning ? QNetwork.FormatFlat(GetNavigationRandomParametersCopy()) : "")
     };
 
     public void UseLearningMethod(LearningMethod method)
@@ -1593,9 +1704,51 @@ public sealed partial class SimulationView
         NavigationDrive = data.drive;
         SetNavigationPlayback(data.showAllEpisodes);
         SetNavigationEarlyStopping(!data.disableEarlyStopping);
-        for (int i = 0; i < NavigationFields.Length; i++) inputs[NavigationFields[i]].text = data.values[i];
+        for (int i = 0; i < NavigationFields.Length; i++)
+        {
+            string key = NavigationFields[i];
+            if (key == "speed")
+            {
+                if (float.TryParse(data.values[i], NumberStyles.Float, Format, out float sp))
+                    SetSpeedInput(sp);
+            }
+            else if (inputs.ContainsKey(key))
+            {
+                inputs[key].text = data.values[i];
+            }
+        }
         SaveCurrentNavPreset();
-        Parameters.text = data.parameters ?? "";
+        if (Manual)
+        {
+            Parameters.text = data.parameters ?? "";
+        }
+        else
+        {
+            Parameters.text = "";
+            if (!string.IsNullOrEmpty(data.parameters) && Learning != LearningMethod.QLearning)
+            {
+                string[] parts = data.parameters.Split(new[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == QNetwork.ParameterCount)
+                {
+                    var parsed = new float[QNetwork.ParameterCount];
+                    bool allOk = true;
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        if (!float.TryParse(parts[i], NumberStyles.Float, Format, out parsed[i]))
+                        {
+                            allOk = false;
+                            break;
+                        }
+                    }
+                    if (allOk)
+                    {
+                        navRandomParameters = parsed;
+                        navRandomGeneration++;
+                        RefreshNavRandomPreview();
+                    }
+                }
+            }
+        }
         Paint(navigationDrive, NavigationDrive);
         RefreshSettings();
         return true;

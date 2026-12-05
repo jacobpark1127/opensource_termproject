@@ -243,10 +243,11 @@ public static class UiKit
     }
 
     // 2배 해상도로 동적 글꼴을 래스터화하고 0.5배 스케일로 선명하게 다운샘플링하는 고해상도 텍스트 생성기.
+    // OS 한글 글꼴의 아래 쏠림을 보정하기 위해 수직 중앙 정렬 텍스트에 폰트 크기 비례 광학 상향 오프셋을 적용한다.
     public static Text CreateCrispText(Transform parent, Font font, string value, int size, float fixedHeight,
         Color color, TextAnchor alignment = TextAnchor.MiddleLeft, bool bold = false,
         bool fillParent = false, float flexibleWidth = -1f, float lineSpacing = 1.15f, bool autoWidth = false,
-        float horizontalPadding = 0f)
+        float horizontalPadding = 0f, float verticalOpticalBias = float.NaN)
     {
         var hostGo = new GameObject("TextHost", typeof(RectTransform));
         var host = (RectTransform)hostGo.transform;
@@ -267,6 +268,13 @@ public static class UiKit
         textRect.anchorMax = new Vector2(1.5f, 1.5f);
         textRect.pivot = new Vector2(.5f, .5f);
         textRect.offsetMin = textRect.offsetMax = Vector2.zero;
+        float opticalY = !float.IsNaN(verticalOpticalBias)
+            ? verticalOpticalBias
+            : (alignment == TextAnchor.MiddleLeft || alignment == TextAnchor.MiddleCenter || alignment == TextAnchor.MiddleRight)
+                ? Mathf.Clamp(size * 0.095f, 1.0f, 2.8f)
+                : 0f;
+        if (Mathf.Abs(opticalY) > 0.001f)
+            textRect.anchoredPosition = new Vector2(0f, opticalY);
         textRect.localScale = new Vector3(1f / TextSuperScale, 1f / TextSuperScale, 1f);
 
         var text = textGo.GetComponent<Text>();

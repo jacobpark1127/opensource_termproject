@@ -66,8 +66,14 @@ public sealed class MotorModel
     public int observations = MotorPolicy.Features, actions = MotorPolicy.Outputs;
     public int completedPairs;
     public float[] weights;
+    public bool hasTrainedWeights = true;
+    public bool hasSettings;
+    public MotorSettings savedSettings;
+    public Vector2 savedWalkTarget;
+    public bool savedShowAllEpisodes;
 
     public bool Compatible(MotorTask expectedTask, CharacterKind expectedCharacter) =>
+        hasTrainedWeights &&
         version == 3 && technique == "paired-es-gait-v3" &&
         Enum.IsDefined(typeof(CharacterKind), character) && character == expectedCharacter &&
         rig == MotorRig.LayoutFor(expectedCharacter) &&
@@ -76,6 +82,12 @@ public sealed class MotorModel
         task == expectedTask && completedPairs > 0 &&
         observations == MotorPolicy.Features && actions == MotorPolicy.Outputs &&
         DataFiles.ValidNumbers(weights, MotorPolicy.Parameters, 10f);
+
+    public bool HasValidSettings(MotorTask expectedTask, CharacterKind expectedCharacter) =>
+        hasSettings && savedSettings != null &&
+        Enum.IsDefined(typeof(CharacterKind), character) && character == expectedCharacter &&
+        task == expectedTask &&
+        SimulationView.ValidMotorSettings(savedSettings, validateInitial: false);
 
     public static string EnvironmentFor(MotorTask task, CharacterKind character) =>
         (task == MotorTask.Walk ? "walk-run-floor-" : "jump-hurdle-018-") +

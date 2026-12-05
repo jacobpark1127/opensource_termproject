@@ -51,6 +51,8 @@ public static class CoreUnitTests
             ("EarlyStopping_NavigationAndMotorStateTransitions", TestEarlyStoppingAndContinuation),
             ("LearnedAi_CourseHurdleAndCrossMapTransfer", TestLearnedAiCourseAndTransfer),
             ("ModelLibrary_MultiModelAndLeaderboardTop5", TestModelLibraryAndLeaderboard),
+            ("ModelLibrary_PerCharacterLeaderboardTop5", TestPerCharacterLeaderboard),
+            ("ModelLibrary_IndividualCategoryReset", TestIndividualCategoryReset),
         };
 
         passed = 0;
@@ -572,6 +574,326 @@ public static class CoreUnitTests
         {
             foreach (var m in createdModels) ModelLibrary.DeleteModelEntry(m);
         }
+    }
+
+    static void TestPerCharacterLeaderboard()
+    {
+        var techWalk = new MotorModel
+        {
+            version = 3,
+            task = MotorTask.Walk,
+            character = CharacterKind.Technyong,
+            rig = MotorRig.LayoutFor(CharacterKind.Technyong),
+            environment = MotorModel.EnvironmentFor(MotorTask.Walk, CharacterKind.Technyong),
+            completedPairs = 10,
+            observations = MotorPolicy.Features,
+            actions = MotorPolicy.Outputs,
+            weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Walk, CharacterKind.Technyong)
+        };
+        var humanWalk = new MotorModel
+        {
+            version = 3,
+            task = MotorTask.Walk,
+            character = CharacterKind.Human,
+            rig = MotorRig.LayoutFor(CharacterKind.Human),
+            environment = MotorModel.EnvironmentFor(MotorTask.Walk, CharacterKind.Human),
+            completedPairs = 14,
+            observations = MotorPolicy.Features,
+            actions = MotorPolicy.Outputs,
+            weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Walk, CharacterKind.Human)
+        };
+        var course1 = RunningCourse.MapWithoutHurdles(RunningCourse.CreateMap(0));
+        var navModel = TrainQuickNavModel(course1, LearningMethod.Dqn, 16, 941);
+
+        // 기존 리더보드 백업 후 검증 완료 시 복원
+        var backupEntries = ModelLibrary.ListLeaderboard();
+        var backupSnaps = new Dictionary<string, LeaderboardSnapshot>();
+        foreach (var b in backupEntries) backupSnaps[b.id] = ModelLibrary.LoadLeaderboardSnapshot(b.id);
+        foreach (var b in backupEntries) ModelLibrary.DeleteLeaderboardEntry(b.id);
+
+        try
+        {
+            LeaderboardEntry MakeEntry(CharacterKind ch, float time) => new LeaderboardEntry
+            {
+                timeSeconds = time,
+                distance = 15.0f,
+                collisions = 0,
+                jumpSummary = "성공",
+                character = ch,
+                courseName = "추천 코스 1 (기본)",
+                walkLabel = "사용자 학습 모델",
+                jumpLabel = "기본 추천 버전",
+                navLabel = "학습 AI · DQN",
+                walkSource = MotorSource.Learned,
+                jumpSource = MotorSource.Prepared,
+                navMode = CourseNavMode.LearnedAi,
+                hasWalkModel = true,
+                hasNavModel = true
+            };
+
+            LeaderboardSnapshot MakeSnap(MotorModel walk) => new LeaderboardSnapshot
+            {
+                hasWalkModel = true,
+                walkModel = walk,
+                hasNavModel = true,
+                navModel = navModel
+            };
+
+            // 1. 테크뇽 6개 저장 -> 상위 5개 유지 + 6위(22.5s) 스냅샷 정리
+            float[] techTimes = { 22.5f, 11.2f, 15.8f, 9.4f, 18.0f, 13.1f };
+            string evictedTechId = null;
+            for (int i = 0; i < techTimes.Length; i++)
+            {
+                var entry = MakeEntry(CharacterKind.Technyong, techTimes[i]);
+                bool saved = ModelLibrary.SaveLeaderboardEntry($"__Test_Tech_{i}", entry, MakeSnap(techWalk), out int rank, out string msg);
+                Assert(saved && rank >= 1 && rank <= 5, $"Technyong run {i} ({techTimes[i]}s) should enter top 5: {msg}");
+                Assert(msg.Contains("테크뇽 리더보드") && msg.Contains($"{rank}위"), $"Technyong save message mismatch: {msg}");
+                if (i == 0) evictedTechId = entry.id;
+            }
+            // 느린 7번째 테크뇽 기록 거부 검증
+            var slowTech = MakeEntry(CharacterKind.Technyong, 25.0f);
+            bool slowTechSaved = ModelLibrary.SaveLeaderboardEntry("__Test_Tech_Slow", slowTech, MakeSnap(techWalk), out int slowTechRank, out string slowTechMsg);
+            Assert(!slowTechSaved && slowTechRank == -1, "Slow Technyong record must be rejected.");
+            Assert(slowTechMsg.Contains("테크뇽") && slowTechMsg.Contains("상위 5위"), $"Slow Technyong message mismatch: {slowTechMsg}");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(evictedTechId) == null, "Evicted Technyong snapshot must be deleted.");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(slowTech.id) == null, "Rejected Technyong snapshot must not be written.");
+
+            // 2. 사람 6개 저장 -> 테크뇽 기록과 독립적으로 상위 5개 유지 + 6위(30.0s) 스냅샷 정리
+            float[] humanTimes = { 30.0f, 14.5f, 19.2f, 8.8f, 21.0f, 12.0f };
+            string evictedHumanId = null;
+            for (int i = 0; i < humanTimes.Length; i++)
+            {
+                var entry = MakeEntry(CharacterKind.Human, humanTimes[i]);
+                bool saved = ModelLibrary.SaveLeaderboardEntry($"__Test_Human_{i}", entry, MakeSnap(humanWalk), out int rank, out string msg);
+                Assert(saved && rank >= 1 && rank <= 5, $"Human run {i} ({humanTimes[i]}s) should enter top 5: {msg}");
+                Assert(msg.Contains("사람 리더보드") && msg.Contains($"{rank}위"), $"Human save message mismatch: {msg}");
+                if (i == 0) evictedHumanId = entry.id;
+            }
+            // 느린 7번째 사람 기록 거부 검증
+            var slowHuman = MakeEntry(CharacterKind.Human, 24.0f);
+            bool slowHumanSaved = ModelLibrary.SaveLeaderboardEntry("__Test_Human_Slow", slowHuman, MakeSnap(humanWalk), out int slowHumanRank, out string slowHumanMsg);
+            Assert(!slowHumanSaved && slowHumanRank == -1, "Slow Human record must be rejected.");
+            Assert(slowHumanMsg.Contains("사람") && slowHumanMsg.Contains("상위 5위"), $"Slow Human message mismatch: {slowHumanMsg}");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(evictedHumanId) == null, "Evicted Human snapshot must be deleted.");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(slowHuman.id) == null, "Rejected Human snapshot must not be written.");
+
+            // 3. 캐릭터별 독립 상위 5개(총 10개) 정렬 및 영구 저장 파일 복원 검증
+            string lbPath = Path.Combine(Application.persistentDataPath, "Technyong", "course-leaderboard.json");
+            Assert(File.Exists(lbPath), "course-leaderboard.json must exist on disk.");
+            string rawJson = File.ReadAllText(lbPath);
+            Assert(rawJson.Contains("__Test_Tech_3") && rawJson.Contains("__Test_Human_3"), "Persisted JSON must contain both characters' records.");
+
+            var techTop = ModelLibrary.ListLeaderboard(CharacterKind.Technyong);
+            var humanTop = ModelLibrary.ListLeaderboard(CharacterKind.Human);
+            var allTop = ModelLibrary.ListLeaderboard();
+
+            Assert(techTop.Count == 5, $"Technyong leaderboard must keep 5 entries, got {techTop.Count}.");
+            Assert(humanTop.Count == 5, $"Human leaderboard must keep 5 entries, got {humanTop.Count}.");
+            Assert(allTop.Count == 10, $"Combined leaderboard must keep 10 entries (5+5), got {allTop.Count}.");
+
+            float[] expectedTech = { 9.4f, 11.2f, 13.1f, 15.8f, 18.0f };
+            float[] expectedHuman = { 8.8f, 12.0f, 14.5f, 19.2f, 21.0f };
+            for (int i = 0; i < 5; i++)
+            {
+                Assert(techTop[i].character == CharacterKind.Technyong && Mathf.Abs(techTop[i].timeSeconds - expectedTech[i]) < 1e-3f,
+                    $"Technyong rank {i + 1} expected {expectedTech[i]}s, got {techTop[i].timeSeconds}s.");
+                Assert(humanTop[i].character == CharacterKind.Human && Mathf.Abs(humanTop[i].timeSeconds - expectedHuman[i]) < 1e-3f,
+                    $"Human rank {i + 1} expected {expectedHuman[i]}s, got {humanTop[i].timeSeconds}s.");
+            }
+
+            // 스냅샷 복원 및 통합 저장소 [리더보드] 항목 연동 확인
+            var techSnap = ModelLibrary.LoadLeaderboardSnapshot(techTop[0].id);
+            var humanSnap = ModelLibrary.LoadLeaderboardSnapshot(humanTop[0].id);
+            Assert(techSnap != null && techSnap.hasWalkModel && ArraysEqual(techSnap.walkModel.weights, techWalk.weights),
+                "Technyong leaderboard snapshot restoration failed.");
+            Assert(humanSnap != null && humanSnap.hasWalkModel && ArraysEqual(humanSnap.walkModel.weights, humanWalk.weights),
+                "Human leaderboard snapshot restoration failed.");
+
+            var unifiedTechWalk = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Walk, CharacterKind.Technyong);
+            var unifiedHumanWalk = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Walk, CharacterKind.Human);
+            var unifiedNav = ModelLibrary.ListUnifiedNavigationEntries();
+            Assert(unifiedTechWalk.FindAll(e => e.kind == SavedEntryKind.Leaderboard).Count == 5,
+                "Unified Technyong walk list must include all 5 Technyong leaderboard entries.");
+            Assert(unifiedHumanWalk.FindAll(e => e.kind == SavedEntryKind.Leaderboard).Count == 5,
+                "Unified Human walk list must include all 5 Human leaderboard entries.");
+            Assert(unifiedNav.FindAll(e => e.kind == SavedEntryKind.Leaderboard).Count == 10,
+                "Unified navigation list must include all 10 leaderboard entries (5+5).");
+
+            // 4. 캐릭터별 독립 삭제 검증
+            string delTechId = techTop[0].id;
+            Assert(ModelLibrary.DeleteLeaderboardEntry(delTechId), "DeleteLeaderboardEntry(Technyong) failed.");
+            Assert(ModelLibrary.ListLeaderboard(CharacterKind.Technyong).Count == 4, "Technyong count must drop to 4.");
+            Assert(ModelLibrary.ListLeaderboard(CharacterKind.Human).Count == 5, "Deleting Technyong entry must not affect Human count.");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(delTechId) == null, "Deleted Technyong snapshot must be removed.");
+
+            string delHumanId = humanTop[0].id;
+            Assert(ModelLibrary.DeleteLeaderboardEntry(delHumanId), "DeleteLeaderboardEntry(Human) failed.");
+            Assert(ModelLibrary.ListLeaderboard(CharacterKind.Human).Count == 4, "Human count must drop to 4.");
+            Assert(ModelLibrary.ListLeaderboard(CharacterKind.Technyong).Count == 4, "Deleting Human entry must not affect Technyong count.");
+            Assert(ModelLibrary.ListLeaderboard().Count == 8, "Combined count must be 8 after deleting one from each character.");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(delHumanId) == null, "Deleted Human snapshot must be removed.");
+        }
+        finally
+        {
+            foreach (var e in ModelLibrary.ListLeaderboard()) ModelLibrary.DeleteLeaderboardEntry(e.id);
+            foreach (var b in backupEntries)
+                ModelLibrary.SaveLeaderboardEntry(b.recordName, b, backupSnaps.TryGetValue(b.id, out var s) ? s : new LeaderboardSnapshot(), out _, out _);
+        }
+    }
+
+    static void TestIndividualCategoryReset()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_UnitTestBackup_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            var techWalk = new MotorModel
+            {
+                version = 3, task = MotorTask.Walk, character = CharacterKind.Technyong,
+                rig = MotorRig.LayoutFor(CharacterKind.Technyong),
+                environment = MotorModel.EnvironmentFor(MotorTask.Walk, CharacterKind.Technyong),
+                completedPairs = 8, observations = MotorPolicy.Features, actions = MotorPolicy.Outputs,
+                weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Walk, CharacterKind.Technyong)
+            };
+            var techJump = new MotorModel
+            {
+                version = 3, task = MotorTask.Jump, character = CharacterKind.Technyong,
+                rig = MotorRig.LayoutFor(CharacterKind.Technyong),
+                environment = MotorModel.EnvironmentFor(MotorTask.Jump, CharacterKind.Technyong),
+                completedPairs = 9, observations = MotorPolicy.Features, actions = MotorPolicy.Outputs,
+                weights = MotorPolicy.CreateRecommendedParameters(MotorTask.Jump, CharacterKind.Technyong)
+            };
+            var course1 = RunningCourse.MapWithoutHurdles(RunningCourse.CreateMap(0));
+            var navModel = TrainQuickNavModel(course1, LearningMethod.Dqn, 16, 955);
+
+            // 1) 5개 카테고리 모두 데이터 채우기
+            var techLbIds = new List<string>();
+            var humanLbIds = new List<string>();
+            for (int i = 0; i < 2; i++)
+            {
+                var te = new LeaderboardEntry
+                {
+                    timeSeconds = 10f + i, distance = 15f, collisions = 0, jumpSummary = "성공",
+                    character = CharacterKind.Technyong, courseName = "추천 코스 1 (기본)",
+                    walkLabel = "걷기", jumpLabel = "점프", navLabel = "A*", hasWalkModel = true
+                };
+                Assert(ModelLibrary.SaveLeaderboardEntry($"ResetTechLb_{i}", te,
+                    new LeaderboardSnapshot { hasWalkModel = true, walkModel = techWalk }, out _, out _),
+                    "Failed to seed Technyong leaderboard.");
+                techLbIds.Add(te.id);
+
+                var he = new LeaderboardEntry
+                {
+                    timeSeconds = 11f + i, distance = 15f, collisions = 0, jumpSummary = "성공",
+                    character = CharacterKind.Human, courseName = "추천 코스 1 (기본)",
+                    walkLabel = "걷기", jumpLabel = "점프", navLabel = "A*", hasNavModel = true
+                };
+                Assert(ModelLibrary.SaveLeaderboardEntry($"ResetHumanLb_{i}", he,
+                    new LeaderboardSnapshot { hasNavModel = true, navModel = navModel }, out _, out _),
+                    "Failed to seed Human leaderboard.");
+                humanLbIds.Add(he.id);
+            }
+
+            // 걷기: 모델 1 + 설정 1 + 레거시 설정 파일 1
+            ModelLibrary.SaveMotorModel("ResetWalkModel", MotorTask.Walk, CharacterKind.Technyong, techWalk, true, out _);
+            ModelLibrary.SaveMotorSettingsEntry("ResetWalkSet", MotorTask.Walk, CharacterKind.Human,
+                MotorSettings.Recommended(MotorTask.Walk, CharacterKind.Human), new Vector2(5f, 7f), false, null, true, out _);
+            DataFiles.Save("settings-Walk-Technyong", MotorSettings.Recommended(MotorTask.Walk, CharacterKind.Technyong));
+
+            // 점프: 모델 1 + 설정 1 + 레거시 설정 파일 1
+            ModelLibrary.SaveMotorModel("ResetJumpModel", MotorTask.Jump, CharacterKind.Technyong, techJump, true, out _);
+            ModelLibrary.SaveMotorSettingsEntry("ResetJumpSet", MotorTask.Jump, CharacterKind.Human,
+                MotorSettings.Recommended(MotorTask.Jump, CharacterKind.Human), Vector2.zero, false, null, true, out _);
+            DataFiles.Save("settings-Jump-Human", MotorSettings.Recommended(MotorTask.Jump, CharacterKind.Human));
+
+            // 길찾기: 모델 1 + 설정 1 + 레거시 dqn-model.json + settings-navigation.json
+            ModelLibrary.SaveNavigationModel("ResetNavModel", navModel, course1, true, out _);
+            ModelLibrary.SaveNavigationSettingsEntry("ResetNavSet",
+                new SimulationView.NavigationPreferences { usesLearning = true, learning = LearningMethod.Reinforce },
+                null, course1, true, out _);
+            DataFiles.Save("dqn-model", navModel);
+            DataFiles.Save("settings-navigation", new SimulationView.NavigationPreferences { usesLearning = true, learning = LearningMethod.Dqn });
+
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.LeaderboardTechnyong) == 2, "Initial Technyong LB count must be 2.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.LeaderboardHuman) == 2, "Initial Human LB count must be 2.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Walk) == 3, $"Initial Walk count must be 3, got {ModelLibrary.CountSavedData(ResetDataCategory.Walk)}.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Jump) == 3, $"Initial Jump count must be 3, got {ModelLibrary.CountSavedData(ResetDataCategory.Jump)}.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Navigation) == 4, $"Initial Nav count must be 4, got {ModelLibrary.CountSavedData(ResetDataCategory.Navigation)}.");
+
+            // 2) ① 리더보드(테크뇽)만 초기화 -> 나머지 4개 유지
+            Assert(ModelLibrary.ClearCategory(ResetDataCategory.LeaderboardTechnyong) == 2, "Clear Technyong LB must remove 2.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.LeaderboardTechnyong) == 0, "Technyong LB must be empty.");
+            foreach (string id in techLbIds)
+                Assert(ModelLibrary.LoadLeaderboardSnapshot(id) == null, "Technyong LB snapshot must be deleted.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.LeaderboardHuman) == 2, "Human LB must stay intact.");
+            Assert(ModelLibrary.LoadLeaderboardSnapshot(humanLbIds[0]) != null, "Human LB snapshot must stay intact.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Walk) == 3, "Walk must stay intact.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Jump) == 3, "Jump must stay intact.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Navigation) == 4, "Navigation must stay intact.");
+
+            // 3) ② 리더보드(사람)만 초기화 -> 나머지 3개 유지
+            Assert(ModelLibrary.ClearCategory(ResetDataCategory.LeaderboardHuman) == 2, "Clear Human LB must remove 2.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.LeaderboardHuman) == 0, "Human LB must be empty.");
+            foreach (string id in humanLbIds)
+                Assert(ModelLibrary.LoadLeaderboardSnapshot(id) == null, "Human LB snapshot must be deleted.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Walk) == 3, "Walk must still stay intact.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Jump) == 3, "Jump must still stay intact.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Navigation) == 4, "Navigation must still stay intact.");
+
+            // 4) ③ 걷기만 초기화 -> 레거시 포함 전체 삭제, 점프·길찾기 유지
+            Assert(ModelLibrary.ClearCategory(ResetDataCategory.Walk) == 3, "Clear Walk must remove 3.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Walk) == 0, "Walk must be empty.");
+            Assert(!DataFiles.Exists("walk-model-technyong") && !DataFiles.Exists("settings-Walk-Technyong"),
+                "Walk legacy files must be deleted.");
+            Assert(ModelLibrary.ListMotorModels(MotorTask.Walk, CharacterKind.Technyong).Count == 0, "Walk models list must be empty.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Jump) == 3 && DataFiles.Exists("jump-model-technyong") && DataFiles.Exists("settings-Jump-Human"),
+                "Jump data & legacy files must stay intact after clearing Walk.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Navigation) == 4 && DataFiles.Exists("navigation-model") && DataFiles.Exists("dqn-model"),
+                "Navigation data & legacy files must stay intact after clearing Walk.");
+
+            // 5) ④ 점프만 초기화 -> 레거시 포함 전체 삭제, 길찾기 유지
+            Assert(ModelLibrary.ClearCategory(ResetDataCategory.Jump) == 3, "Clear Jump must remove 3.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Jump) == 0, "Jump must be empty.");
+            Assert(!DataFiles.Exists("jump-model-technyong") && !DataFiles.Exists("settings-Jump-Human"),
+                "Jump legacy files must be deleted.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Navigation) == 4 && DataFiles.Exists("navigation-model") && DataFiles.Exists("dqn-model") && DataFiles.Exists("settings-navigation"),
+                "Navigation data must stay intact after clearing Jump.");
+
+            // 6) ⑤ 길찾기만 초기화 -> 레거시 포함 전체 삭제
+            Assert(ModelLibrary.ClearCategory(ResetDataCategory.Navigation) == 4, "Clear Navigation must remove 4.");
+            Assert(ModelLibrary.CountSavedData(ResetDataCategory.Navigation) == 0, "Navigation must be empty.");
+            Assert(!DataFiles.Exists("navigation-model") && !DataFiles.Exists("dqn-model") && !DataFiles.Exists("settings-navigation"),
+                "Navigation legacy files must be deleted.");
+            Assert(ModelLibrary.ListNavigationModels().Count == 0, "Navigation models list must be empty.");
+
+            // 7) 디스크 재조회(앱 재시작 시뮬레이션) 후에도 5개 카테고리 모두 0건 유지
+            foreach (ResetDataCategory cat in Enum.GetValues(typeof(ResetDataCategory)))
+                Assert(ModelLibrary.CountSavedData(cat) == 0, $"After restart reload, {cat} must remain 0.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void CopyDirectoryRecursive(string sourceDir, string targetDir)
+    {
+        Directory.CreateDirectory(targetDir);
+        foreach (string file in Directory.GetFiles(sourceDir))
+            File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), true);
+        foreach (string dir in Directory.GetDirectories(sourceDir))
+            CopyDirectoryRecursive(dir, Path.Combine(targetDir, Path.GetFileName(dir)));
     }
 
     static bool ArraysEqual(float[] a, float[] b, float eps = 1e-6f)

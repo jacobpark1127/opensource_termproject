@@ -19,20 +19,25 @@ public sealed partial class SimulationView
     readonly SimulationApp app;
     readonly MotorSimulation motor;
     readonly RectTransform root, home, characterSelect, settings, run, mapForm, algorithmForm, cameraToolbar, trainingPanel;
-    readonly RectTransform topHud;
+    readonly RectTransform topHud, controlsGuideHud;
     readonly List<(RectTransform frame, RectTransform content, float width)> centeredCards = new();
-    readonly Text hudBadge, hudDetail;
+    readonly Text hudBadge, hudDetail, controlsGuideText;
     readonly UiKit.ProgressBar hudProgressBar, navProgressBar;
     readonly Text navProgressLabel;
-    readonly Text settingsStatus, runStatus, result, comparison, history, weightsBefore, weightsAfter, speedLabel, algorithmHint;
-    readonly Slider speedSlider, trainingSlider;
-    readonly Text trainingSpeedLabel;
+    readonly Text settingsStatus, runStatus, result, comparison, history, speedLabel, algorithmHint;
+    readonly InputField weightsBeforeField, weightsAfterField;
+    float[] weightsBeforeValues, weightsAfterValues;
+    readonly Slider speedSlider, trainingSlider, navSettingsSpeedSlider;
+    readonly Text trainingSpeedLabel, navSettingsSpeedLabel;
     readonly Button pause, reopenPanel, hudSettingsBtn;
     readonly Button[] settingsTabs, mapTools, obstacleKinds, navigationPlaybackOptions, navigationEarlyStopOptions;
     readonly RectTransform ai, search, epsilon, network, manual, navRandomGroup, navRandomPreviewBox, aiResult, weights;
-    readonly Button[] methods, learning, searches, initialization;
-    readonly Button stop, demo, saveNavigation, save, load, historyPrev, historyNext, openModel, showWeights, navRandomToggleBtn;
-    readonly Text navRandomHeader, navRandomInHid, navRandomHidBias, navRandomHidOut, navRandomOutBias;
+    readonly RectTransform navDemoVersionGroup;
+    readonly Button[] methods, learning, searches, initialization, navDemoSources;
+    readonly Button stop, demo, saveNavigation, historyPrev, historyNext, showWeights, navRandomToggleBtn;
+    readonly Button navStartTrainBtn, navStartDemoBtn, navPickModelBtn;
+    readonly Text navRandomHeader, navSelectedModelLabel;
+    readonly InputField navRandomTextField;
     float[] navRandomParameters;
     int navRandomGeneration;
     bool navRandomExpanded;
@@ -51,14 +56,16 @@ public sealed partial class SimulationView
     FullScreenMode lastFullScreenMode;
     public UnityEngine.Rect CameraViewport { get; private set; } = MapCamera.FullViewport;
     public bool UsesLearning { get; private set; } = true;
-    public LearningMethod Learning { get; private set; } = LearningMethod.Dqn;
+    public LearningMethod Learning { get; private set; } = LearningMethod.QLearning;
     public SearchMethod Search { get; private set; }
+    public MotorSource NavDemoSource { get; private set; } = MotorSource.Prepared;
     public bool EditingMap { get; private set; } = true;
     public bool NavigationFullPlayback { get; private set; }
     public bool NavigationEarlyStopping { get; private set; } = true;
     public float TrainingSpeed => trainingSlider.value;
     public bool Manual { get; private set; }
     public float Speed => speedSlider.value;
+    public float NavigationPreviewSpeed => navSettingsSpeedSlider != null ? navSettingsSpeedSlider.value : 3f;
     public bool PanelCollapsed { get; private set; }
     public InputField Parameters { get; }
     public TooltipController Tooltip => tooltip;
@@ -141,6 +148,10 @@ public sealed partial class SimulationView
         MakePanelTitleRow(settingsHead, "길찾기 학습 및 알고리즘", out _);
         NavigationButtons(settingsHead, app);
         settingsTabs = Choices(settingsHead, new[] { "맵 편집", "알고리즘 설정" }, index => SelectPage(index == 0), segmented: true);
+        navSettingsSpeedLabel = Label(settingsHead, "길찾기 미리보기 속도  3.00 단위/초", 12, 18, muted, TextAnchor.MiddleCenter);
+        navSettingsSpeedSlider = MakeSlider(settingsHead, .25f, 10f, 3f);
+        navSettingsSpeedSlider.onValueChanged.AddListener(_ => UpdateNavPreviewSpeedLabel());
+        UpdateNavPreviewSpeedLabel();
         UiKit.AddDivider(settings);
 
         mapForm = PanelScroll(settings, "Map editor");
@@ -250,8 +261,13 @@ public sealed partial class SimulationView
         navRandomGroup = Group(network, "Random initialization");
         navRandomToggleBtn = MakeButton(navRandomGroup, "설정된 무작위 초기값 보기", ToggleNavRandomPreview, false, 30);
         Label(navRandomGroup, "'무작위'를 다시 누르면 새 값이 생성되며, 학습 시작 시 이 값이 그대로 적용됩니다.", 11, 0, muted);
-        navRandomPreviewBox = CreateRandomPreviewBox(navRandomGroup, "NavRandomPreviewBox", 168f,
-            out navRandomHeader, out navRandomInHid, out navRandomHidBias, out navRandomHidOut, out navRandomOutBias);
+        navRandomPreviewBox = CreateRandomPreviewBox(navRandomGroup, "NavRandomPreviewBox", 176f,
+            out navRandomHeader, out navRandomTextField, () =>
+            {
+                if (navRandomParameters == null) return;
+                GUIUtility.systemCopyBuffer = QNetwork.FormatFlat(navRandomParameters);
+                SettingsStatus($"무작위 신경망 초기값 {navRandomParameters.Length}개를 클립보드에 복사했습니다.");
+            });
 
         manual = Group(network, "Manual initialization");
         Label(manual, $"{QNetwork.ParameterCount}개 입력 (쉼표·공백·줄바꿈 구분, 각 -10~10)\n입력 가중치 → 은닉 편향 → 출력 가중치 → 출력 편향", 12, 0, muted);
@@ -266,16 +282,25 @@ public sealed partial class SimulationView
         navActionsLayout.padding = new RectOffset(0, 0, 0, 4);
         BuildNavigationSettingsActions(navSettingsActions, app);
 
-        var runOptBlock = SectionBlock(form, "실행 및 모델 관리");
-        openModel = MakeButton(runOptBlock, "저장된 DQN 시연 열기", app.OpenSavedDqn);
-        Field(runOptBlock, "speed", "길찾기 미리보기 속도 (단위/초, 0.25~10)", "3",
-            "계산된 최종 경로를 3D 화면에서 캐릭터가 따라가는 시각화 속도입니다. 학습 자체의 정확도에는 영향을 주지 않습니다.");
-        MakeButton(runOptBlock, "저장한 AI 길찾기 시연", app.OpenSavedNavigation);
-        BuildNavigationFeatures(runOptBlock, app);
+        var navDemoBlock = SectionBlock(form, "시연에서 사용할 버전",
+            titleTooltip: "시연 실행 시 현재 알고리즘의 기본 추천 정책(기본 추천 버전)을 쓸지, 직접 학습해 저장한 AI 모델(사용자 학습 버전)을 쓸지 고릅니다.");
+        navDemoVersionGroup = Group(navDemoBlock, "Nav demo version");
+        navDemoSources = Choices(navDemoVersionGroup, new[] { "기본 추천 버전", "사용자 학습 버전" }, index =>
+        {
+            SetNavDemoSource((MotorSource)index);
+        }, segmented: true);
+        Paint(navDemoSources, 0);
+        navSelectedModelLabel = Label(navDemoVersionGroup, "선택된 길찾기 모델: 기본 추천 버전", 12, 0, muted);
+        navPickModelBtn = MakeButton(navDemoVersionGroup, "저장된 모델 목록에서 불러오기", () => OpenNavigationModelPicker(forCourse: false), false, 32);
+        navPickModelBtn.gameObject.SetActive(false);
+        Label(navDemoVersionGroup, "기본 추천 버전은 선택한 알고리즘의 추천 정책으로 바로 실행되며, 사용자 학습 버전은 직접 학습해 저장한 모델을 사용합니다.", 12, 0, muted);
+        BuildNavigationFeatures(navDemoBlock, app);
 
         var settingsFoot = MakeFooterDock(settings, "Settings footer");
         settingsStatus = MakeFooterStatus(settingsFoot);
-        MakeButton(settingsFoot, "시뮬레이션 시작", app.StartSimulation, true, 44);
+        var navFootActions = Row(settingsFoot, 8);
+        navStartTrainBtn = MakeButton(navFootActions, "학습 시작", app.StartNavigationTraining, true, 44);
+        navStartDemoBtn = MakeButton(navFootActions, "시연 실행", app.StartNavigationDemo, false, 44);
 
         // ===== 4. 길찾기 실행·결과 패널 =====
         run = Side(root, "Simulation");
@@ -310,9 +335,6 @@ public sealed partial class SimulationView
         demo = MakeButton(actions, "학습된 AI 시연", app.Demonstrate, true);
         MakeButton(actions, "학습 초기화", app.ResetLearning);
         saveNavigation = MakeButton(aiActionBlock, "길찾기 AI 저장", app.SaveNavigation);
-        var fileActions = Row(aiActionBlock, 6);
-        save = MakeButton(fileActions, "DQN 모델 저장", app.Save);
-        load = MakeButton(fileActions, "DQN 모델 불러오기", app.Load);
         var historyActions = Row(aiActionBlock, 6);
         historyPrev = MakeButton(historyActions, "이전 보상 기록", () => app.ChangeHistoryPage(-1));
         historyNext = MakeButton(historyActions, "다음 보상 기록", () => app.ChangeHistoryPage(1));
@@ -321,9 +343,34 @@ public sealed partial class SimulationView
 
         var comparisons = SectionBlock(output, "같은 맵에서 실행한 결과");
         comparison = Label(comparisons, "", 13, 0, muted);
-        weights = SectionBlock(output, "신경망 파라미터");
-        weightsBefore = Label(weights, "", 12, 0, muted);
-        weightsAfter = Label(weights, "", 12, 0, muted);
+        weights = SectionBlock(output, "신경망 파라미터 (드래그·Ctrl+C 복사 가능)");
+        var wCopyRow = Row(weights, 6);
+        MakeButton(wCopyRow, "초기값 전체 복사", () =>
+        {
+            string clip = weightsBeforeValues != null && weightsBeforeValues.Length > 0
+                ? QNetwork.FormatFlat(weightsBeforeValues)
+                : weightsBeforeField.text;
+            if (!string.IsNullOrEmpty(clip))
+            {
+                GUIUtility.systemCopyBuffer = clip;
+                RunStatus("초기 가중치와 편향을 클립보드에 복사했습니다.");
+            }
+        }, false, 28, fontSizeOverride: 11);
+        MakeButton(wCopyRow, "최종값 전체 복사", () =>
+        {
+            string clip = weightsAfterValues != null && weightsAfterValues.Length > 0
+                ? QNetwork.FormatFlat(weightsAfterValues)
+                : weightsAfterField.text;
+            if (!string.IsNullOrEmpty(clip))
+            {
+                GUIUtility.systemCopyBuffer = clip;
+                RunStatus("최종 가중치와 편향을 클립보드에 복사했습니다.");
+            }
+        }, false, 28, fontSizeOverride: 11);
+        Label(weights, "초기 가중치와 편향", 11, 16, ink, bold: true);
+        weightsBeforeField = MakeReadOnlyCopyField(weights, "", 132f);
+        Label(weights, "최종 가중치와 편향", 11, 16, ink, bold: true);
+        weightsAfterField = MakeReadOnlyCopyField(weights, "", 132f);
         weights.gameObject.SetActive(false);
 
         var runFoot = MakeFooterDock(run, "Simulation footer");
@@ -369,6 +416,28 @@ public sealed partial class SimulationView
 
         reopenPanel = MakeFloatingButton(root, "창 열기", () => SetPanelCollapsed(false));
         reopenPanel.gameObject.SetActive(false);
+
+        // 우측 하단 3D 카메라 조작 상시 안내 오버레이 (클릭·드래그 완전 투과)
+        controlsGuideHud = RoundedBox(root, "ControlsGuideHUD", UiKit.HudGlass);
+        UiKit.AddBorder(controlsGuideHud, UiKit.CardBorder);
+        controlsGuideHud.GetComponent<Image>().raycastTarget = false;
+        var guideCg = controlsGuideHud.gameObject.AddComponent<CanvasGroup>();
+        guideCg.interactable = false;
+        guideCg.blocksRaycasts = false;
+        controlsGuideHud.anchorMin = controlsGuideHud.anchorMax = controlsGuideHud.pivot = new Vector2(1f, 0f);
+        controlsGuideHud.anchoredPosition = new Vector2(-14f, 12f);
+        var guideHlg = controlsGuideHud.gameObject.AddComponent<HorizontalLayoutGroup>();
+        guideHlg.padding = new RectOffset(12, 12, 6, 6);
+        guideHlg.childAlignment = TextAnchor.MiddleCenter;
+        guideHlg.childControlWidth = guideHlg.childControlHeight = true;
+        guideHlg.childForceExpandWidth = guideHlg.childForceExpandHeight = false;
+        var guideCsf = controlsGuideHud.gameObject.AddComponent<ContentSizeFitter>();
+        guideCsf.horizontalFit = ContentSizeFitter.FitMode.PreferredSize;
+        guideCsf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+        controlsGuideText = UiKit.CreateCrispText(controlsGuideHud, font,
+            "우클릭 드래그: 회전  |  좌클릭 드래그: 이동  |  휠: 확대/축소",
+            11, 16f, muted, TextAnchor.MiddleCenter, bold: false, fillParent: false, flexibleWidth: 0f, autoWidth: true);
+        controlsGuideHud.gameObject.SetActive(false);
 
         settings.gameObject.SetActive(false);
         run.gameObject.SetActive(false);
@@ -467,10 +536,11 @@ public sealed partial class SimulationView
     {
         if (navRandomParameters == null) return;
         navRandomHeader.text = $"생성된 무작위 초기값 ({QNetwork.ParameterCount}개 · #{navRandomGeneration})";
-        navRandomInHid.text = QNetwork.FormatSection(navRandomParameters, 0, QNetwork.HiddenBias);
-        navRandomHidBias.text = QNetwork.FormatSection(navRandomParameters, QNetwork.HiddenBias, QNetwork.Hidden);
-        navRandomHidOut.text = QNetwork.FormatSection(navRandomParameters, QNetwork.OutputWeights, QNetwork.Hidden * QNetwork.Output);
-        navRandomOutBias.text = QNetwork.FormatSection(navRandomParameters, QNetwork.OutputBias, QNetwork.Output);
+        navRandomTextField.text =
+            $"[입력→은닉 가중치]\n{QNetwork.FormatSection(navRandomParameters, 0, QNetwork.HiddenBias)}\n\n" +
+            $"[은닉 편향]\n{QNetwork.FormatSection(navRandomParameters, QNetwork.HiddenBias, QNetwork.Hidden)}\n\n" +
+            $"[은닉→출력 가중치]\n{QNetwork.FormatSection(navRandomParameters, QNetwork.OutputWeights, QNetwork.Hidden * QNetwork.Output)}\n\n" +
+            $"[출력 편향]\n{QNetwork.FormatSection(navRandomParameters, QNetwork.OutputBias, QNetwork.Output)}";
         if (navRandomExpanded && navRandomPreviewBox.gameObject.activeInHierarchy)
             RebuildPreviewScroll(navRandomPreviewBox);
     }
@@ -485,39 +555,57 @@ public sealed partial class SimulationView
     }
 
     RectTransform CreateRandomPreviewBox(RectTransform parent, string name, float height,
-        out Text header, out Text inHid, out Text hidBias, out Text hidOut, out Text outBias)
+        out Text header, out InputField selectableField, Action onCopyAll)
     {
         var box = RoundedBox(parent, name, UiKit.CardInset);
         UiKit.AddBorder(box, UiKit.CardBorder);
-        var le = box.gameObject.AddComponent<LayoutElement>();
-        le.minHeight = le.preferredHeight = height;
-        le.flexibleHeight = 0f;
+        var vlg = box.gameObject.AddComponent<VerticalLayoutGroup>();
+        vlg.padding = new RectOffset(8, 8, 7, 8);
+        vlg.spacing = 6;
+        vlg.childControlWidth = vlg.childControlHeight = true;
+        vlg.childForceExpandWidth = true;
+        vlg.childForceExpandHeight = false;
 
-        var content = ScrollContent(box, 2f);
-        Vertical(content, 4);
-        content.GetComponent<VerticalLayoutGroup>().padding = new RectOffset(8, 12, 8, 8);
+        var topRow = Row(box, 6);
+        topRow.GetComponent<HorizontalLayoutGroup>().childForceExpandWidth = false;
+        header = UiKit.CreateCrispText(topRow, font, "", 12, 22f, ink, TextAnchor.MiddleLeft,
+            bold: true, fillParent: false, flexibleWidth: 1f);
+        var copyBtn = MakeButton(topRow, "전체 복사", () => onCopyAll?.Invoke(), false, 24, fontSizeOverride: 11);
+        var copyLe = copyBtn.GetComponent<LayoutElement>();
+        copyLe.minWidth = copyLe.preferredWidth = 68f;
+        copyLe.flexibleWidth = 0f;
 
-        header = Label(content, "", 12, 0, ink, TextAnchor.UpperLeft, bold: true);
-        Label(content, "입력→은닉 가중치", 11, 0, ink, TextAnchor.UpperLeft, bold: true);
-        inHid = Label(content, "", 11, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.2f);
-        Label(content, "은닉 편향", 11, 0, ink, TextAnchor.UpperLeft, bold: true);
-        hidBias = Label(content, "", 11, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.2f);
-        Label(content, "은닉→출력 가중치", 11, 0, ink, TextAnchor.UpperLeft, bold: true);
-        hidOut = Label(content, "", 11, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.2f);
-        Label(content, "출력 편향", 11, 0, ink, TextAnchor.UpperLeft, bold: true);
-        outBias = Label(content, "", 11, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.2f);
-
+        selectableField = MakeReadOnlyCopyField(box, "", Mathf.Max(110f, height - 40f));
         box.gameObject.SetActive(false);
         return box;
     }
 
+    InputField MakeReadOnlyCopyField(RectTransform parent, string value, float height)
+    {
+        var field = Input(parent, value, "표시할 파라미터가 없습니다.", height, multiline: true);
+        field.readOnly = true;
+        field.textComponent.fontSize = 11 * UiKit.TextSuperScale;
+        field.textComponent.color = muted;
+        field.textComponent.lineSpacing = 1.18f;
+        return field;
+    }
+
     static void RebuildPreviewScroll(RectTransform previewBox)
     {
-        var sr = previewBox.GetComponent<ScrollRect>();
-        if (sr == null || sr.content == null) return;
-        LayoutRebuilder.ForceRebuildLayoutImmediate(sr.content);
-        sr.StopMovement();
-        sr.content.anchoredPosition = Vector2.zero;
+        LayoutRebuilder.ForceRebuildLayoutImmediate(previewBox);
+    }
+
+    public void SetNavDemoSource(MotorSource source)
+    {
+        NavDemoSource = source;
+        if (navDemoSources != null) Paint(navDemoSources, (int)source);
+        RefreshSelectedModelLabels();
+    }
+
+    void UpdateNavPreviewSpeedLabel()
+    {
+        if (navSettingsSpeedLabel != null)
+            navSettingsSpeedLabel.text = $"길찾기 미리보기 속도  {NavigationPreviewSpeed:F2} 단위/초";
     }
 
     void RefreshSettings()
@@ -526,12 +614,20 @@ public sealed partial class SimulationView
         Paint(learning, (int)Learning);
         Paint(searches, (int)Search);
         Paint(initialization, Manual ? 1 : 0);
+        if (navDemoSources != null) Paint(navDemoSources, (int)NavDemoSource);
         ai.gameObject.SetActive(UsesLearning);
         search.gameObject.SetActive(!UsesLearning);
-        openModel.gameObject.SetActive(UsesLearning && Learning == LearningMethod.Dqn);
         network.gameObject.SetActive(Learning != LearningMethod.QLearning);
+        if (navSaveSettingsBtn != null)
+            navSaveSettingsBtn.gameObject.SetActive(UsesLearning);
         if (navRecommendBtn != null)
             navRecommendBtn.gameObject.SetActive(UsesLearning);
+        if (navDemoVersionGroup != null)
+            navDemoVersionGroup.gameObject.SetActive(UsesLearning);
+        if (navStartTrainBtn != null)
+            navStartTrainBtn.gameObject.SetActive(UsesLearning);
+        if (navStartDemoBtn != null)
+            UiKit.StyleButton(navStartDemoBtn, !UsesLearning);
         epsilon.gameObject.SetActive(true);
         navRandomGroup.gameObject.SetActive(!Manual);
         manual.gameObject.SetActive(Manual);
@@ -539,6 +635,7 @@ public sealed partial class SimulationView
             ? "0.25단위 상태표에 목적지 기준 8방향 가치를 저장하며, 역방향 백업으로 미로를 빠르게 수렴합니다."
             : Learning == LearningMethod.Dqn ? "12→32→8 신경망과 Double DQN·최단 성공 경로 재생으로 8방향 행동 가치를 학습합니다."
             : "크리틱 가치를 8방향 Softmax 정책으로 증류하는 Actor-Critic + Self-Imitation 정책 경사로 학습합니다.";
+        RefreshSelectedModelLabels();
         if (algorithmForm != null) RebuildLayout(algorithmForm);
     }
 
@@ -550,6 +647,18 @@ public sealed partial class SimulationView
         algorithmForm.parent.parent.gameObject.SetActive(!map);
         Paint(settingsTabs, map ? 0 : 1);
         RebuildLayout(map ? mapForm : algorithmForm);
+        UpdateControlsGuide(settings.gameObject.activeSelf, map);
+    }
+
+    void UpdateControlsGuide(bool visible, bool clickEditMode = false)
+    {
+        if (controlsGuideHud == null || controlsGuideText == null) return;
+        controlsGuideHud.gameObject.SetActive(visible);
+        if (!visible) return;
+        controlsGuideText.text = clickEditMode
+            ? "우클릭 드래그: 회전  |  좌클릭 드래그: 이동  |  짧은 좌클릭: 배치·선택  |  휠: 확대/축소"
+            : "우클릭 드래그: 회전  |  좌클릭 드래그: 이동  |  휠: 확대/축소";
+        LayoutRebuilder.ForceRebuildLayoutImmediate(controlsGuideHud);
     }
 
     public bool IsOverCameraControls(Vector2 screen)
@@ -621,8 +730,16 @@ public sealed partial class SimulationView
         UpdateSpeedLabel();
     }
 
-    public string Value(string key) => inputs[key].text;
-    public void SetSpeedInput(float speed) => inputs["speed"].text = speed.ToString("0.##", CultureInfo.InvariantCulture);
+    public string Value(string key) =>
+        key == "speed" ? NavigationPreviewSpeed.ToString("0.##", CultureInfo.InvariantCulture) : inputs[key].text;
+    public void SetSpeedInput(float speed)
+    {
+        if (navSettingsSpeedSlider != null)
+        {
+            navSettingsSpeedSlider.value = Mathf.Clamp(speed, .25f, 10f);
+            UpdateNavPreviewSpeedLabel();
+        }
+    }
     public void SettingsStatus(string message) => settingsStatus.text = message;
     public void RunStatus(string message) => runStatus.text = message;
     public void Result(string message) => result.text = message;
@@ -637,12 +754,17 @@ public sealed partial class SimulationView
         showWeights.GetComponentInChildren<Text>().text = visible ? "가중치와 편향 접기" : "초기·최종 가중치와 편향 보기";
     }
 
-    public void InitialValues(string message)
+    public void InitialValues(string message, float[] values = null)
     {
-        weightsBefore.text = message;
+        weightsBeforeValues = values != null ? (float[])values.Clone() : null;
+        weightsBeforeField.text = message ?? "";
         if (weights.gameObject.activeSelf) ToggleWeights();
     }
-    public void TrainedValues(string message) => weightsAfter.text = message;
+    public void TrainedValues(string message, float[] values = null)
+    {
+        weightsAfterValues = values != null ? (float[])values.Clone() : null;
+        weightsAfterField.text = message ?? "";
+    }
 
     public void HistoryControls(bool previous, bool next, bool visible)
     {
@@ -651,19 +773,14 @@ public sealed partial class SimulationView
         historyNext.interactable = next;
     }
 
-    public void Controls(bool aiMode, bool dqn, bool busy, bool ready)
+    public void Controls(bool aiMode, bool busy, bool ready)
     {
         aiResult.gameObject.SetActive(aiMode);
         showWeights.gameObject.SetActive(aiMode && Learning != LearningMethod.QLearning);
-        showWeights.interactable = !string.IsNullOrEmpty(weightsBefore.text) || !string.IsNullOrEmpty(weightsAfter.text);
+        showWeights.interactable = !string.IsNullOrEmpty(weightsBeforeField.text) || !string.IsNullOrEmpty(weightsAfterField.text);
         stop.interactable = busy;
         demo.interactable = !busy && ready;
         saveNavigation.interactable = !busy && ready;
-        save.transform.parent.gameObject.SetActive(dqn);
-        save.gameObject.SetActive(dqn);
-        load.gameObject.SetActive(dqn);
-        save.interactable = !busy && ready;
-        load.interactable = !busy;
     }
 
     void UpdateSpeedLabel() => speedLabel.text = $"이동 속도  {Speed:F2} 단위/초 (실행 중 조절 가능)";
@@ -802,6 +919,7 @@ public sealed partial class SimulationView
         if (cameraToolbar != null) cameraToolbar.SetAsLastSibling();
         if (topHud != null) topHud.SetAsLastSibling();
         if (reopenPanel != null) reopenPanel.transform.SetAsLastSibling();
+        if (controlsGuideHud != null) controlsGuideHud.SetAsLastSibling();
 
         // 3. 비차단 리더보드 플로팅 창 & 우측 상단 버튼 행(전체화면·트로피)
         if (leaderboardWindow != null) leaderboardWindow.SetAsLastSibling();
@@ -813,8 +931,9 @@ public sealed partial class SimulationView
         if (trainingResultModal != null) trainingResultModal.SetAsLastSibling();
         if (navigationResultModal != null) navigationResultModal.SetAsLastSibling();
 
-        // 5. 모델 목록 · 캐릭터 오버레이 · 이름 입력 · 저장 확인 모달
+        // 5. 모델 목록 · 데이터 초기화 · 캐릭터 오버레이 · 이름 입력 · 저장 확인 모달
         if (modelListModal != null) modelListModal.SetAsLastSibling();
+        if (dataResetModal != null) dataResetModal.SetAsLastSibling();
         if (characterSelectOverlayMode && characterSelect != null)
         {
             characterSelect.SetAsLastSibling();
@@ -1071,7 +1190,8 @@ public sealed partial class SimulationView
         img.color = UiKit.HelpBg;
         img.raycastTarget = true;
 
-        UiKit.CreateCrispText(icon, font, "?", 12, 0f, UiKit.Ink, TextAnchor.MiddleCenter, bold: true, fillParent: true);
+        UiKit.CreateCrispText(icon, font, "?", 12, 0f, UiKit.Ink, TextAnchor.MiddleCenter, bold: true, fillParent: true,
+            verticalOpticalBias: 1.35f);
 
         var trigger = icon.gameObject.AddComponent<TooltipTrigger>();
         trigger.Bind(tooltip, title, body, img);
@@ -1352,8 +1472,8 @@ public sealed partial class SimulationView
         var rt = (RectTransform)go.transform;
         rt.SetParent(parent, false);
         Fill(rt);
-        rt.offsetMin = new Vector2(20, 8);
-        rt.offsetMax = new Vector2(-20, -8);
+        rt.offsetMin = multiline ? new Vector2(20, 8) : new Vector2(20, 10);
+        rt.offsetMax = multiline ? new Vector2(-20, -8) : new Vector2(-20, -6);
         var txt = go.GetComponent<Text>();
         txt.font = font;
         txt.fontSize = rawSize;

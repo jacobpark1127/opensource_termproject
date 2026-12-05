@@ -606,6 +606,11 @@ public sealed class MotorSimulation : MonoBehaviour
         target = task == MotorTask.Walk ? view.WalkTarget : JumpGoalPoint;
         if (!CheckTarget()) return;
         PreparePracticeStage();
+        string chosenModelLabel = view.MotorDemoSource == MotorSource.Prepared
+            ? "기본 추천 버전"
+            : $"사용자 학습 버전 ({SelectedMotorModelLabel(task)})";
+        lastDemoModelLabel = chosenModelLabel;
+        lastResultWasDemoOnly = false;
         run = task == MotorTask.Walk ? RunKind.WalkDemo : RunKind.JumpDemo;
         if (task == MotorTask.Walk) walk = chosen;
         else jump = chosen;
@@ -615,6 +620,9 @@ public sealed class MotorSimulation : MonoBehaviour
         ResetTrial(Direction(start, target));
         Report("물리 시연 중");
     }
+
+    string lastDemoModelLabel;
+    bool lastResultWasDemoOnly;
 
     public void ResetCourseToStandby()
     {
@@ -835,32 +843,46 @@ public sealed class MotorSimulation : MonoBehaviour
 
     public void SaveSettings()
     {
-        if (!view.TryMotorSettings(task, out var values)) return;
+        if (!view.TryMotorSettings(task, out _)) return;
+        view.PromptSaveMotorSettings(task);
+    }
+
+    public string SuggestMotorSettingsName(MotorTask kind) =>
+        ModelLibrary.SuggestMotorSettingsName(kind, CurrentChar);
+
+    public bool MotorEntryNameExists(MotorTask kind, string rawName) =>
+        ModelLibrary.ModelNameExists(kind == MotorTask.Walk ? ModelCategory.Walk : ModelCategory.Jump, rawName, CurrentChar);
+
+    public bool SaveMotorSettingsNamed(MotorTask kind, string rawName, bool overwrite, out string message)
+    {
+        if (!view.TryMotorSettings(kind, out var values))
+        {
+            message = "현재 입력된 설정 범위를 확인하세요.";
+            return false;
+        }
         try
         {
-            DataFiles.Save($"settings-{task}-{CurrentChar}",
-                new MotorPreferences
-                {
-                    task = task, character = CurrentChar, values = values, target = view.WalkTarget,
-                    showAllEpisodes = view.MotorFullPlayback
-                });
-            view.MotorStatus("현재 설정을 저장했습니다.", "");
+            var trainedOrNull = models[(int)CurrentChar, (int)kind];
+            ModelLibrary.SaveMotorSettingsEntry(rawName, kind, CurrentChar, values, view.WalkTarget,
+                view.MotorFullPlayback, trainedOrNull, overwrite, out string finalName);
+            if (trainedOrNull != null && trainedOrNull.Compatible(kind, CurrentChar))
+                selectedModelNames[(int)CurrentChar, (int)kind] = finalName;
+            message = $"'{finalName}' {(kind == MotorTask.Walk ? "걷기" : "점프")} 설정을 통합 저장소에 저장했습니다.";
+            view.MotorStatus(message, "");
+            view.RefreshSelectedModelLabels();
+            return true;
         }
-        catch (Exception ex) { view.MotorStatus("설정 저장 실패. " + ex.Message, ""); }
+        catch (Exception ex)
+        {
+            message = "설정 저장 실패: " + ex.Message;
+            view.MotorStatus(message, "");
+            return false;
+        }
     }
 
     public void LoadSettings()
     {
-        try
-        {
-            var saved = DataFiles.Load<MotorPreferences>($"settings-{task}-{CurrentChar}");
-            if (!saved.Valid(task, CurrentChar)) throw new InvalidOperationException("설정 버전, 캐릭터 또는 입력 범위가 맞지 않습니다.");
-            view.ApplyMotorSettings(saved.values);
-            view.SetMotorPlayback(saved.showAllEpisodes);
-            if (task == MotorTask.Walk) view.SetWalkTarget(saved.target);
-            view.MotorStatus("설정을 불러왔습니다.", "");
-        }
-        catch (Exception ex) { view.MotorStatus("설정 불러오기 실패. " + ex.Message, ""); }
+        view.OpenMotorModelPicker(task, forCourse: false);
     }
 
     [Serializable]
@@ -945,6 +967,7 @@ public sealed class MotorSimulation : MonoBehaviour
 
         bool canContinue = lastTrainedModel != null && lastTrainedTask == task && lastTrainedChar == ch;
         int continueEp = canContinue ? ComputeMotorContinueEpisodes() : 0;
+        lastResultWasDemoOnly = false;
         view.ShowTrainingResultModal(new TrainingResultSummary(
             lastTrainedTask,
             demoSuccess,
@@ -988,6 +1011,14 @@ public sealed class MotorSimulation : MonoBehaviour
         }
         try
         {
+            // 저장 시 당시 학습 설정값도 모델에 함께 포함해 통합 저장소에서 완전 복원 가능하게 유지
+            if (view != null && view.TryMotorSettings(lastTrainedTask, out var curSettings))
+            {
+                lastTrainedModel.hasSettings = true;
+                lastTrainedModel.savedSettings = curSettings;
+                lastTrainedModel.savedWalkTarget = lastTrainedTask == MotorTask.Walk ? lastTrainedTarget : view.WalkTarget;
+                lastTrainedModel.savedShowAllEpisodes = view.MotorFullPlayback;
+            }
             ModelLibrary.SaveMotorModel(rawName, lastTrainedTask, lastTrainedChar, lastTrainedModel, overwrite, out string finalName);
             lastTrainedSaved = true;
             selectedModelNames[(int)lastTrainedChar, (int)lastTrainedTask] = finalName;
@@ -1025,22 +1056,74 @@ public sealed class MotorSimulation : MonoBehaviour
         }
     }
 
-    public bool SelectSavedMotorModel(MotorTask kind, SavedModelEntry entry, out string message)
+    public int ResetSavedMotorCategory(MotorTask kind)
+    {
+        int removed = ModelLibrary.ClearMotorCategory(kind);
+        for (int c = 0; c < 2; c++)
+        {
+            models[c, (int)kind] = null;
+            selectedModelNames[c, (int)kind] = null;
+        }
+        if (lastTrainedModel != null && lastTrainedTask == kind)
+        {
+            lastTrainedModel = null;
+            lastTrainedSaved = false;
+        }
+        if (kind == MotorTask.Walk) lastCourseWalkModel = null;
+        else lastCourseJumpModel = null;
+        view?.RefreshSelectedModelLabels();
+        return removed;
+    }
+
+    public int ResetLeaderboardCategory(CharacterKind character)
+    {
+        int removed = ModelLibrary.ClearLeaderboard(character);
+        if (lastCourseEntry != null && lastCourseEntry.character == character)
+            lastCourseSavedToLeaderboard = false;
+        view?.RefreshLeaderboardWindow();
+        view?.RefreshSelectedModelLabels();
+        return removed;
+    }
+
+    public bool SelectSavedMotorModel(MotorTask kind, SavedModelEntry entry, out string message, bool restoreSettings = true)
     {
         try
         {
             var ch = CurrentChar;
-            var loaded = ModelLibrary.LoadMotorModel(entry, kind, ch);
-            models[(int)ch, (int)kind] = loaded;
-            selectedModelNames[(int)ch, (int)kind] = entry.name;
-            message = $"'{entry.name}' {(kind == MotorTask.Walk ? "걷기" : "점프")} 모델을 불러왔습니다.";
+            var bundle = ModelLibrary.LoadMotorBundle(entry, kind, ch);
+            bool restoredSettings = false;
+            if (restoreSettings && bundle.HasValidSettings(kind, ch))
+            {
+                view.ApplyMotorSettings(bundle.savedSettings);
+                view.SetMotorPlayback(bundle.savedShowAllEpisodes);
+                if (kind == MotorTask.Walk && ValidTarget(bundle.savedWalkTarget))
+                    view.SetWalkTarget(bundle.savedWalkTarget);
+                restoredSettings = true;
+            }
+
+            if (bundle.Compatible(kind, ch))
+            {
+                models[(int)ch, (int)kind] = bundle;
+                selectedModelNames[(int)ch, (int)kind] = entry.name;
+                message = restoredSettings
+                    ? $"'{entry.name}' {(kind == MotorTask.Walk ? "걷기" : "점프")} 모델과 설정을 불러왔습니다."
+                    : $"'{entry.name}' {(kind == MotorTask.Walk ? "걷기" : "점프")} 모델을 불러왔습니다.";
+            }
+            else if (restoredSettings)
+            {
+                message = $"'{entry.name}' {(kind == MotorTask.Walk ? "걷기" : "점프")} 설정을 불러왔습니다. '학습 시작'으로 학습하세요.";
+            }
+            else
+            {
+                throw new InvalidOperationException("복원 가능한 모델 또는 설정 데이터가 없습니다.");
+            }
             view.MotorStatus(message, "");
             view.RefreshSelectedModelLabels();
             return true;
         }
         catch (Exception ex)
         {
-            message = "모델 불러오기 실패: " + ex.Message;
+            message = "불러오기 실패: " + ex.Message;
             view.MotorStatus(message, "");
             return false;
         }
@@ -1060,6 +1143,8 @@ public sealed class MotorSimulation : MonoBehaviour
         catch { return null; }
     }
 
+    public CharacterKind LastCourseCharacter => lastCourseEntry != null ? lastCourseEntry.character : CurrentChar;
+
     public string SuggestCourseLeaderboardName() =>
         lastCourseEntry != null
             ? ModelLibrary.SuggestLeaderboardName(lastCourseEntry.character, courseEditor.Map, lastCourseEntry.timeSeconds)
@@ -1076,14 +1161,20 @@ public sealed class MotorSimulation : MonoBehaviour
         if (ok)
         {
             lastCourseSavedToLeaderboard = true;
-            view?.RefreshLeaderboardWindow();
+            view?.RefreshLeaderboardWindow(lastCourseEntry.character);
         }
         return ok;
     }
 
     public void ReplayLastTrainedModel()
     {
-        if (run != RunKind.Idle || lastTrainedModel == null) return;
+        if (run != RunKind.Idle) return;
+        if (lastResultWasDemoOnly)
+        {
+            Demonstrate();
+            return;
+        }
+        if (lastTrainedModel == null) return;
         task = lastTrainedTask;
         start = lastTrainedStart;
         target = lastTrainedTarget;
@@ -1112,6 +1203,11 @@ public sealed class MotorSimulation : MonoBehaviour
         saved.trainingStart = start;
         saved.trainingGoal = target;
         saved.maxEpisodeTicks = settings.steps;
+        saved.hasTrainedWeights = true;
+        saved.hasSettings = settings != null;
+        saved.savedSettings = settings;
+        saved.savedWalkTarget = task == MotorTask.Walk ? target : (view != null ? view.WalkTarget : new Vector2(5, 8));
+        saved.savedShowAllEpisodes = fullTrainingPlayback;
         return saved;
     }
 
@@ -1534,7 +1630,9 @@ public sealed class MotorSimulation : MonoBehaviour
 
     void FinishTrial(string outcome, bool success, bool manualStop = false)
     {
-        bool course = run == RunKind.Course;
+        RunKind prevRun = run;
+        bool course = prevRun == RunKind.Course;
+        bool practiceDemo = prevRun == RunKind.WalkDemo || prevRun == RunKind.JumpDemo;
         bool hadHurdles = crossings.Count > 0;
         run = RunKind.Idle;
         paused = false;
@@ -1546,6 +1644,31 @@ public sealed class MotorSimulation : MonoBehaviour
 
         string result = course ? $"목적지 도착 {(success ? "성공" : "실패")} · {failDetail}" : "시연 결과 · " + outcome;
         view.MotorStatus(result, Metrics() + (course && !string.IsNullOrEmpty(transferNote) ? "\n" + transferNote : ""));
+
+        if (practiceDemo && !manualStop)
+        {
+            lastResultWasDemoOnly = true;
+            MotorTask demoTask = prevRun == RunKind.JumpDemo ? MotorTask.Jump : MotorTask.Walk;
+            view.ShowTrainingResultModal(new TrainingResultSummary(
+                demoTask,
+                success,
+                outcome,
+                0, 0, 0, 0,
+                CurrentChar == CharacterKind.Human ? "사람모델" : "테크뇽",
+                time,
+                distance,
+                peak,
+                stage != null ? stage.Collisions : 0,
+                stage != null && stage.Fell,
+                canSave: false,
+                alreadySaved: false,
+                saveFileName: "",
+                isDemoOnly: true,
+                demoModelLabel: lastDemoModelLabel ?? "기본 추천 버전",
+                demoHurdleContact: stage != null && stage.HurdleContact,
+                demoLanded: jumped));
+            return;
+        }
 
         if (course && !manualStop)
         {
@@ -1578,14 +1701,24 @@ public sealed class MotorSimulation : MonoBehaviour
                     hasJumpModel = lastCourseJumpModel != null,
                     hasNavModel = lastCourseNavModel != null
                 };
+                var navPrefsSnap = view != null ? view.CaptureNavigationSettings() : null;
                 lastCourseSnapshot = new LeaderboardSnapshot
                 {
                     hasWalkModel = lastCourseWalkModel != null,
                     walkModel = lastCourseWalkModel,
+                    hasWalkSettings = lastCourseWalkModel != null && lastCourseWalkModel.hasSettings,
+                    walkSettings = lastCourseWalkModel != null && lastCourseWalkModel.hasSettings ? lastCourseWalkModel.savedSettings : null,
+                    walkTarget = lastCourseWalkModel != null && lastCourseWalkModel.hasSettings ? lastCourseWalkModel.savedWalkTarget : (view != null ? view.WalkTarget : new Vector2(5, 8)),
+                    walkShowAllEpisodes = lastCourseWalkModel != null && lastCourseWalkModel.savedShowAllEpisodes,
                     hasJumpModel = lastCourseJumpModel != null,
                     jumpModel = lastCourseJumpModel,
+                    hasJumpSettings = lastCourseJumpModel != null && lastCourseJumpModel.hasSettings,
+                    jumpSettings = lastCourseJumpModel != null && lastCourseJumpModel.hasSettings ? lastCourseJumpModel.savedSettings : null,
+                    jumpShowAllEpisodes = lastCourseJumpModel != null && lastCourseJumpModel.savedShowAllEpisodes,
                     hasNavModel = lastCourseNavModel != null,
-                    navModel = lastCourseNavModel
+                    navModel = lastCourseNavModel,
+                    hasNavSettings = (lastCourseNavModel != null && lastCourseNavModel.hasSettings) || navPrefsSnap != null,
+                    navSettings = (lastCourseNavModel != null && lastCourseNavModel.hasSettings) ? lastCourseNavModel.savedSettings : navPrefsSnap
                 };
                 lastCourseSavedToLeaderboard = false;
             }

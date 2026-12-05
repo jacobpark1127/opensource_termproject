@@ -14,12 +14,23 @@ public sealed partial class SimulationView
     // 다중 모델 선택 · 삭제 목록 모달
     RectTransform modelListModal, modelListContent;
     Text modelListTitle, modelListStatus;
+    Button modelListResetBtn;
+    ResetDataCategory modelListResetCategory;
     Action modelListRefresh;
+
+    // 항목별 저장 데이터 초기화 모달
+    RectTransform dataResetModal;
+    Text dataResetStatus;
+    readonly Text[] dataResetCountLabels = new Text[5];
+    readonly Button[] dataResetButtons = new Button[5];
 
     // 우측 상단 트로피 버튼 & 비차단(Non-blocking) 플로팅 리더보드 창
     Button trophyButton;
     Image trophyBtnBg, trophyIconImg;
     RectTransform leaderboardWindow, leaderboardListContent;
+    Button[] leaderboardCharTabs;
+    Button leaderboardResetBtn;
+    CharacterKind leaderboardTabChar = CharacterKind.Technyong;
     Text leaderboardStatusText;
     bool leaderboardOpen;
 
@@ -38,6 +49,7 @@ public sealed partial class SimulationView
     {
         BuildNameInputModal(root);
         BuildModelListModal(root);
+        BuildDataResetModal(root);
         BuildLeaderboardUi(root);
     }
 
@@ -189,12 +201,106 @@ public sealed partial class SimulationView
             });
     }
 
+    public void PromptSaveMotorSettings(MotorTask kind, Action<string> onSaved = null)
+    {
+        string suggestion = motor.SuggestMotorSettingsName(kind);
+        string taskLabel = kind == MotorTask.Walk ? "걷기" : "점프";
+        OpenNameInputModal(
+            $"{taskLabel} 설정 저장",
+            "현재 학습 설정(보상·초기값·옵션)을 통합 저장소에 이름으로 저장합니다.",
+            suggestion,
+            "저장",
+            raw =>
+            {
+                string clean = ModelLibrary.SanitizeName(raw);
+                if (string.IsNullOrEmpty(clean))
+                {
+                    SetNameModalError("유효한 이름을 입력하세요. (특수문자 제외)");
+                    return false;
+                }
+                if (motor.MotorEntryNameExists(kind, clean))
+                {
+                    nameInputModal.gameObject.SetActive(false);
+                    ConfirmThree(
+                        $"'{clean}' 이름의 항목이 이미 있습니다.\n덮어쓰시겠습니까?",
+                        "덮어쓰기",
+                        "새 이름으로 저장 (자동 번호)",
+                        "취소",
+                        onPrimary: () =>
+                        {
+                            if (motor.SaveMotorSettingsNamed(kind, clean, overwrite: true, out string msg))
+                                onSaved?.Invoke(msg);
+                        },
+                        onSecondary: () =>
+                        {
+                            if (motor.SaveMotorSettingsNamed(kind, clean, overwrite: false, out string msg))
+                                onSaved?.Invoke(msg);
+                        });
+                    return true;
+                }
+                if (motor.SaveMotorSettingsNamed(kind, clean, overwrite: false, out string okMsg))
+                {
+                    onSaved?.Invoke(okMsg);
+                    return true;
+                }
+                SetNameModalError(okMsg);
+                return false;
+            });
+    }
+
+    public void PromptSaveNavigationSettings(Action<string> onSaved = null)
+    {
+        string suggestion = app.SuggestNavigationSettingsName();
+        OpenNameInputModal(
+            "길찾기 설정 저장",
+            "현재 길찾기 AI 알고리즘·보상·탐험률·초기값을 통합 저장소에 이름으로 저장합니다.",
+            suggestion,
+            "저장",
+            raw =>
+            {
+                string clean = ModelLibrary.SanitizeName(raw);
+                if (string.IsNullOrEmpty(clean))
+                {
+                    SetNameModalError("유효한 이름을 입력하세요. (특수문자 제외)");
+                    return false;
+                }
+                if (app.NavigationModelNameExists(clean))
+                {
+                    nameInputModal.gameObject.SetActive(false);
+                    ConfirmThree(
+                        $"'{clean}' 이름의 항목이 이미 있습니다.\n덮어쓰시겠습니까?",
+                        "덮어쓰기",
+                        "새 이름으로 저장 (자동 번호)",
+                        "취소",
+                        onPrimary: () =>
+                        {
+                            if (app.SaveNavigationSettingsNamed(clean, overwrite: true, out string msg))
+                                onSaved?.Invoke(msg);
+                        },
+                        onSecondary: () =>
+                        {
+                            if (app.SaveNavigationSettingsNamed(clean, overwrite: false, out string msg))
+                                onSaved?.Invoke(msg);
+                        });
+                    return true;
+                }
+                if (app.SaveNavigationSettingsNamed(clean, overwrite: false, out string okMsg))
+                {
+                    onSaved?.Invoke(okMsg);
+                    return true;
+                }
+                SetNameModalError(okMsg);
+                return false;
+            });
+    }
+
     public void PromptSaveLeaderboard(Action<string> onSaved = null)
     {
         string suggestion = motor.SuggestCourseLeaderboardName();
+        string charName = motor.LastCourseCharacter == CharacterKind.Human ? "사람" : "테크뇽";
         OpenNameInputModal(
             "리더보드에 기록 저장",
-            "최종 장애물 달리기 상위 5위 기록과 사용된 모델 조합을 함께 저장합니다.",
+            $"{charName} 캐릭터 상위 5위 완주 기록과 사용된 모델 조합을 함께 저장합니다.",
             suggestion,
             "리더보드 등록",
             raw =>
@@ -223,8 +329,8 @@ public sealed partial class SimulationView
         Fill(modelListModal);
         var card = CenteredCard(modelListModal, "Model list card", 520, 10, 24, out _);
 
-        modelListTitle = Label(card, "저장된 모델 목록", 21, 28, ink, TextAnchor.MiddleCenter, bold: true);
-        Label(card, "원하는 모델 이름을 클릭하면 즉시 불러옵니다.", 12, 18, muted, TextAnchor.MiddleCenter);
+        modelListTitle = Label(card, "통합 저장 목록", 21, 28, ink, TextAnchor.MiddleCenter, bold: true);
+        Label(card, "학습 모델 · 수동 설정 · 리더보드 항목을 선택해 설정과 모델을 함께 불러옵니다.", 12, 18, muted, TextAnchor.MiddleCenter);
         UiKit.AddDivider(card);
 
         var listBox = RoundedBox(card, "ModelListBox", UiKit.CardInset);
@@ -238,7 +344,18 @@ public sealed partial class SimulationView
         modelListContent.GetComponent<VerticalLayoutGroup>().padding = new RectOffset(8, 12, 8, 8);
 
         modelListStatus = Label(card, "", 12, 0, muted, TextAnchor.MiddleCenter);
-        MakeButton(card, "닫기", () => modelListModal.gameObject.SetActive(false), false, 38);
+        var footerRow = Row(card, 8);
+        modelListResetBtn = MakeButton(footerRow, "목록 전체 초기화", () =>
+        {
+            ConfirmResetCategory(modelListResetCategory, msg =>
+            {
+                modelListStatus.text = msg;
+                modelListStatus.color = muted;
+                modelListRefresh?.Invoke();
+            });
+        }, false, 38, fontSizeOverride: 13);
+        UiKit.StyleButton(modelListResetBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
+        MakeButton(footerRow, "닫기", () => modelListModal.gameObject.SetActive(false), false, 38);
 
         modelListModal.gameObject.SetActive(false);
     }
@@ -248,36 +365,61 @@ public sealed partial class SimulationView
         tooltip?.Hide();
         string taskName = kind == MotorTask.Walk ? "걷기" : "점프";
         string charName = app.CurrentCharacter == CharacterKind.Human ? "사람" : "테크뇽";
-        modelListTitle.text = $"{charName} · 저장된 {taskName} 모델";
+        modelListResetCategory = kind == MotorTask.Walk ? ResetDataCategory.Walk : ResetDataCategory.Jump;
+        modelListTitle.text = forCourse
+            ? $"{charName} · 최종 코스용 {taskName} 모델"
+            : $"{charName} · {taskName} 통합 저장 목록";
         modelListStatus.text = "";
 
         modelListRefresh = () =>
         {
-            var entries = ModelLibrary.ListMotorModels(kind, app.CurrentCharacter);
+            var entries = ModelLibrary.ListUnifiedMotorEntries(kind, app.CurrentCharacter, requireTrainedModel: forCourse);
+            if (modelListResetBtn != null)
+                modelListResetBtn.interactable = ModelLibrary.CountSavedData(modelListResetCategory) > 0;
             PopulateModelList(entries,
                 onSelect: entry =>
                 {
-                    if (motor.SelectSavedMotorModel(kind, entry, out string msg))
+                    Action applyAction = () =>
                     {
-                        if (forCourse)
+                        if (motor.SelectSavedMotorModel(kind, entry, out string msg, restoreSettings: !forCourse))
                         {
-                            if (kind == MotorTask.Walk) SetCourseWalkSource(MotorSource.Learned);
-                            else SetCourseJumpSource(MotorSource.Learned);
+                            if (forCourse)
+                            {
+                                if (kind == MotorTask.Walk) SetCourseWalkSource(MotorSource.Learned);
+                                else SetCourseJumpSource(MotorSource.Learned);
+                            }
+                            else if (entry.hasModel)
+                            {
+                                SetMotorDemoSource(MotorSource.Learned);
+                            }
+                            modelListModal.gameObject.SetActive(false);
                         }
-                        else SetMotorDemoSource(MotorSource.Learned);
-                        modelListModal.gameObject.SetActive(false);
+                        else
+                        {
+                            modelListStatus.text = msg;
+                            modelListStatus.color = new Color(.96f, .64f, .62f);
+                        }
+                    };
+
+                    if (forCourse)
+                    {
+                        applyAction();
                     }
                     else
                     {
-                        modelListStatus.text = msg;
-                        modelListStatus.color = new Color(.96f, .64f, .62f);
+                        Confirm(
+                            $"'{entry.name}' 항목을 불러오시겠습니까?\n불러오면 현재 설정된 값들이 저장된 값으로 변경됩니다.",
+                            "불러오기",
+                            "취소",
+                            applyAction);
                     }
                 },
                 onDelete: entry =>
                 {
                     ModelLibrary.DeleteModelEntry(entry);
                     motor.OnSavedModelDeleted(kind, app.CurrentCharacter, entry.name);
-                    modelListStatus.text = $"'{entry.name}' 모델을 삭제했습니다.";
+                    if (entry.kind == SavedEntryKind.Leaderboard) RefreshLeaderboardWindow();
+                    modelListStatus.text = $"'{entry.name}' 항목을 삭제했습니다.";
                     modelListStatus.color = muted;
                     RefreshSelectedModelLabels();
                     modelListRefresh?.Invoke();
@@ -292,34 +434,54 @@ public sealed partial class SimulationView
     public void OpenNavigationModelPicker(bool forCourse)
     {
         tooltip?.Hide();
-        modelListTitle.text = forCourse ? "최종 코스용 길찾기 AI 모델 선택" : "저장된 길찾기 AI 모델 목록";
+        modelListResetCategory = ResetDataCategory.Navigation;
+        modelListTitle.text = forCourse ? "최종 코스용 길찾기 AI 모델 선택" : "길찾기 통합 저장 목록";
         modelListStatus.text = "";
 
         modelListRefresh = () =>
         {
-            var entries = ModelLibrary.ListNavigationModels();
+            var entries = ModelLibrary.ListUnifiedNavigationEntries(requireTrainedModel: forCourse);
+            if (modelListResetBtn != null)
+                modelListResetBtn.interactable = ModelLibrary.CountSavedData(modelListResetCategory) > 0;
             PopulateModelList(entries,
                 onSelect: entry =>
                 {
-                    bool ok = forCourse
-                        ? app.SelectSavedNavigationForCourse(entry, out string msg)
-                        : app.OpenSavedNavigationEntry(entry, out msg);
-                    if (ok)
+                    Action applyAction = () =>
                     {
-                        if (forCourse) SetCourseNavMode(CourseNavMode.LearnedAi);
-                        modelListModal.gameObject.SetActive(false);
+                        bool ok = forCourse
+                            ? app.SelectSavedNavigationForCourse(entry, out string msg)
+                            : app.SelectSavedNavigationInSettings(entry, out msg);
+                        if (ok)
+                        {
+                            if (forCourse) SetCourseNavMode(CourseNavMode.LearnedAi);
+                            modelListModal.gameObject.SetActive(false);
+                        }
+                        else
+                        {
+                            modelListStatus.text = msg;
+                            modelListStatus.color = new Color(.96f, .64f, .62f);
+                        }
+                    };
+
+                    if (forCourse)
+                    {
+                        applyAction();
                     }
                     else
                     {
-                        modelListStatus.text = msg;
-                        modelListStatus.color = new Color(.96f, .64f, .62f);
+                        Confirm(
+                            $"'{entry.name}' 항목을 불러오시겠습니까?\n불러오면 현재 설정된 값들이 저장된 값으로 변경됩니다.",
+                            "불러오기",
+                            "취소",
+                            applyAction);
                     }
                 },
                 onDelete: entry =>
                 {
                     ModelLibrary.DeleteModelEntry(entry);
                     app.OnSavedNavigationModelDeleted(entry.name);
-                    modelListStatus.text = $"'{entry.name}' 모델을 삭제했습니다.";
+                    if (entry.kind == SavedEntryKind.Leaderboard) RefreshLeaderboardWindow();
+                    modelListStatus.text = $"'{entry.name}' 항목을 삭제했습니다.";
                     modelListStatus.color = muted;
                     RefreshSelectedModelLabels();
                     modelListRefresh?.Invoke();
@@ -334,11 +496,17 @@ public sealed partial class SimulationView
     void PopulateModelList(List<SavedModelEntry> entries, Action<SavedModelEntry> onSelect, Action<SavedModelEntry> onDelete)
     {
         for (int i = modelListContent.childCount - 1; i >= 0; i--)
-            UnityEngine.Object.Destroy(modelListContent.GetChild(i).gameObject);
+        {
+            var child = modelListContent.GetChild(i).gameObject;
+            child.SetActive(false);
+            child.transform.SetParent(null, false);
+            if (Application.isPlaying) UnityEngine.Object.Destroy(child);
+            else UnityEngine.Object.DestroyImmediate(child);
+        }
 
         if (entries == null || entries.Count == 0)
         {
-            Label(modelListContent, "저장된 모델이 아직 없습니다.\n학습 완료 후 결과창에서 이름을 입력해 저장해 보세요.",
+            Label(modelListContent, "저장된 항목이 아직 없습니다.\n'설정 저장', 학습 완료 후 저장, 또는 리더보드 등록으로 추가해 보세요.",
                 13, 0, muted, TextAnchor.MiddleCenter, lineSpacing: 1.35f);
         }
         else
@@ -375,7 +543,7 @@ public sealed partial class SimulationView
                 tv.childForceExpandWidth = true;
                 tv.childForceExpandHeight = false;
                 tv.childAlignment = TextAnchor.MiddleLeft;
-                Label(selectRect, captured.name, 13, 0, ink, TextAnchor.UpperLeft, bold: true, lineSpacing: 1.2f);
+                Label(selectRect, $"{captured.SourceTag}  {captured.name}", 13, 0, ink, TextAnchor.UpperLeft, bold: true, lineSpacing: 1.2f);
                 string sub = string.IsNullOrEmpty(captured.savedAt)
                     ? captured.summary
                     : $"{captured.summary}  ·  {captured.savedAt}";
@@ -433,6 +601,15 @@ public sealed partial class SimulationView
         if (courseJumpPickBtn != null)
             courseJumpPickBtn.gameObject.SetActive(jumpLearned);
 
+        // 길찾기 학습 화면 시연 버전 동기화
+        bool navLearnedDemo = NavDemoSource == MotorSource.Learned;
+        if (navSelectedModelLabel != null)
+            navSelectedModelLabel.text = navLearnedDemo
+                ? $"선택된 길찾기 모델: {app.SelectedNavigationModelLabel}"
+                : "선택된 길찾기 모델: 기본 추천 버전";
+        if (navPickModelBtn != null)
+            navPickModelBtn.gameObject.SetActive(UsesLearning && navLearnedDemo);
+
         // 최종 장애물 달리기: 길찾기 방식 동기화 (사용자 AI 선택 시에만 노출)
         bool navLearned = CourseNavigationMode == CourseNavMode.LearnedAi;
         if (courseLearnedAiGroup != null)
@@ -442,6 +619,8 @@ public sealed partial class SimulationView
 
         if (motorScrollContent != null && motorPanel != null && motorPanel.gameObject.activeInHierarchy)
             RebuildLayout(motorScrollContent);
+        if (algorithmForm != null && settings != null && settings.gameObject.activeInHierarchy)
+            RebuildLayout(algorithmForm);
     }
 
     // ==================== 3. 우측 상단 트로피 버튼 & 비차단 플로팅 리더보드 ====================
@@ -475,7 +654,7 @@ public sealed partial class SimulationView
 
         var tipTrigger = btnRect.gameObject.AddComponent<TooltipTrigger>();
         tipTrigger.Bind(tooltip, "최종 트랙 리더보드",
-            "최종 장애물 달리기 상위 5개 완주 기록을 확인하고 모델을 바로 불러옵니다.",
+            "최종 장애물 달리기 캐릭터별 상위 5개 완주 기록을 확인하고 모델을 바로 불러옵니다.",
             badgeImage: null,
             shouldShow: () => !IsLeaderboardOpen,
             preferBelow: true);
@@ -557,10 +736,20 @@ public sealed partial class SimulationView
 
         UiKit.AddDivider(leaderboardWindow);
 
+        // 캐릭터별(테크뇽 | 사람) 리더보드 세그먼트 탭
+        leaderboardCharTabs = Choices(leaderboardWindow, new[] { "테크뇽", "사람" },
+            index => SelectLeaderboardTab((CharacterKind)index), segmented: true);
+        var tabGroupRt = (RectTransform)leaderboardCharTabs[0].transform.parent;
+        tabGroupRt.name = "LeaderboardCharTabs";
+        var tabLe = tabGroupRt.gameObject.AddComponent<LayoutElement>();
+        tabLe.minHeight = tabLe.preferredHeight = 36f;
+        tabLe.flexibleHeight = 0f;
+        Paint(leaderboardCharTabs, (int)leaderboardTabChar);
+
         var scrollWrap = RoundedBox(leaderboardWindow, "LeaderboardScrollWrap", UiKit.CardInset);
         UiKit.AddBorder(scrollWrap, UiKit.CardBorder);
         var swLe = scrollWrap.gameObject.AddComponent<LayoutElement>();
-        swLe.minHeight = 160f;
+        swLe.minHeight = 96f;
         swLe.flexibleHeight = 1f;
 
         leaderboardListContent = ScrollContent(scrollWrap, 2f);
@@ -569,11 +758,174 @@ public sealed partial class SimulationView
 
         leaderboardStatusText = Label(leaderboardWindow, "시뮬레이션 진행 중에도 자유롭게 열고 닫을 수 있습니다.", 11, 0, muted, TextAnchor.MiddleLeft);
 
+        leaderboardResetBtn = MakeButton(leaderboardWindow, "테크뇽 기록 초기화", () =>
+        {
+            var cat = leaderboardTabChar == CharacterKind.Human
+                ? ResetDataCategory.LeaderboardHuman
+                : ResetDataCategory.LeaderboardTechnyong;
+            ConfirmResetCategory(cat, msg =>
+            {
+                leaderboardStatusText.text = msg;
+                leaderboardStatusText.color = muted;
+                RefreshLeaderboardWindow();
+            });
+        }, false, 30, fontSizeOverride: 12);
+        UiKit.StyleButton(leaderboardResetBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
+
         trophyButton.gameObject.SetActive(false);
         leaderboardWindow.gameObject.SetActive(false);
     }
 
+    // ==================== 4. 항목별 저장 데이터 초기화 모달 ====================
+
+    static readonly string[] ResetCategoryTitles =
+    {
+        "리더보드 (테크뇽)",
+        "리더보드 (사람)",
+        "걷기 저장 데이터",
+        "점프 저장 데이터",
+        "길찾기 저장 데이터"
+    };
+
+    static string ResetConfirmPrompt(ResetDataCategory category)
+    {
+        switch (category)
+        {
+            case ResetDataCategory.LeaderboardTechnyong:
+                return "테크뇽 리더보드 기록을 모두 삭제할까요?\n삭제된 데이터는 복구할 수 없습니다.";
+            case ResetDataCategory.LeaderboardHuman:
+                return "사람 리더보드 기록을 모두 삭제할까요?\n삭제된 데이터는 복구할 수 없습니다.";
+            case ResetDataCategory.Walk:
+                return "걷기 저장 데이터(학습 모델·설정)를 모두 삭제할까요?\n리더보드 기록은 유지되며, 삭제된 데이터는 복구할 수 없습니다.";
+            case ResetDataCategory.Jump:
+                return "점프 저장 데이터(학습 모델·설정)를 모두 삭제할까요?\n리더보드 기록은 유지되며, 삭제된 데이터는 복구할 수 없습니다.";
+            case ResetDataCategory.Navigation:
+                return "길찾기 저장 데이터(AI 모델·설정)를 모두 삭제할까요?\n리더보드 기록은 유지되며, 삭제된 데이터는 복구할 수 없습니다.";
+            default:
+                return "선택한 저장 데이터를 초기화할까요?\n삭제된 데이터는 복구할 수 없습니다.";
+        }
+    }
+
+    void BuildDataResetModal(RectTransform root)
+    {
+        dataResetModal = Box(root, "Data reset overlay", new Color(.03f, .035f, .045f, .78f));
+        Fill(dataResetModal);
+        var card = CenteredCard(dataResetModal, "Data reset card", 520, 10, 24, out _);
+
+        Label(card, "저장 데이터 초기화", 21, 28, ink, TextAnchor.MiddleCenter, bold: true);
+        Label(card, "초기화할 항목을 선택하세요. 선택한 항목만 삭제되며 다른 데이터는 유지됩니다.",
+            12, 0, muted, TextAnchor.MiddleCenter, lineSpacing: 1.25f);
+        UiKit.AddDivider(card);
+
+        for (int i = 0; i < 5; i++)
+        {
+            var cat = (ResetDataCategory)i;
+            var row = RoundedBox(card, $"ResetRow_{cat}", UiKit.CardBg);
+            UiKit.AddBorder(row, UiKit.CardBorder);
+            var hlg = row.gameObject.AddComponent<HorizontalLayoutGroup>();
+            hlg.padding = new RectOffset(12, 10, 8, 8);
+            hlg.spacing = 10;
+            hlg.childControlWidth = hlg.childControlHeight = true;
+            hlg.childForceExpandWidth = false;
+            hlg.childForceExpandHeight = false;
+            hlg.childAlignment = TextAnchor.MiddleLeft;
+            var rowLe = row.gameObject.AddComponent<LayoutElement>();
+            rowLe.minHeight = rowLe.preferredHeight = 52f;
+            rowLe.flexibleHeight = 0f;
+
+            var infoCol = Rect(row, "InfoCol");
+            var infoVlg = infoCol.gameObject.AddComponent<VerticalLayoutGroup>();
+            infoVlg.spacing = 2;
+            infoVlg.childControlWidth = true;
+            infoVlg.childControlHeight = true;
+            infoVlg.childForceExpandWidth = true;
+            infoVlg.childForceExpandHeight = false;
+            var infoLe = infoCol.gameObject.AddComponent<LayoutElement>();
+            infoLe.flexibleWidth = 1f;
+
+            Label(infoCol, ResetCategoryTitles[i], 13, 18, ink, TextAnchor.MiddleLeft, bold: true);
+            dataResetCountLabels[i] = Label(infoCol, "비어 있음", 11, 16, muted, TextAnchor.MiddleLeft);
+
+            var resetBtn = MakeButton(row, "초기화", () =>
+            {
+                ConfirmResetCategory(cat, msg =>
+                {
+                    if (dataResetStatus != null)
+                    {
+                        dataResetStatus.text = msg;
+                        dataResetStatus.color = new Color(.78f, .88f, 1f);
+                    }
+                    RefreshDataResetModal();
+                });
+            }, false, 32, fontSizeOverride: 12);
+            UiKit.StyleButton(resetBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
+            var btnLe = resetBtn.GetComponent<LayoutElement>();
+            btnLe.minWidth = btnLe.preferredWidth = 68f;
+            btnLe.flexibleWidth = 0f;
+            dataResetButtons[i] = resetBtn;
+        }
+
+        dataResetStatus = Label(card, "", 12, 0, muted, TextAnchor.MiddleCenter);
+        MakeButton(card, "닫기", () => dataResetModal.gameObject.SetActive(false), false, 38);
+
+        dataResetModal.gameObject.SetActive(false);
+    }
+
+    public void OpenDataResetModal()
+    {
+        tooltip?.Hide();
+        if (dataResetModal == null) return;
+        if (dataResetStatus != null)
+        {
+            dataResetStatus.text = "";
+            dataResetStatus.color = muted;
+        }
+        RefreshDataResetModal();
+        SyncLayerOrder();
+        OpenCard(dataResetModal);
+    }
+
+    public void RefreshDataResetModal()
+    {
+        if (dataResetModal == null) return;
+        for (int i = 0; i < 5; i++)
+        {
+            int count = ModelLibrary.CountSavedData((ResetDataCategory)i);
+            if (dataResetCountLabels[i] != null)
+            {
+                dataResetCountLabels[i].text = count > 0 ? $"{count}개 저장됨" : "비어 있음";
+                dataResetCountLabels[i].color = count > 0 ? new Color(.76f, .88f, 1f) : muted;
+            }
+            if (dataResetButtons[i] != null)
+                dataResetButtons[i].interactable = count > 0;
+        }
+        if (dataResetModal.gameObject.activeInHierarchy)
+            RebuildLayout(dataResetModal);
+    }
+
+    public void ConfirmResetCategory(ResetDataCategory category, Action<string> onCleared = null)
+    {
+        Confirm(
+            ResetConfirmPrompt(category),
+            "초기화",
+            "취소",
+            () =>
+            {
+                app.ClearSavedDataCategory(category, out string msg);
+                onCleared?.Invoke(msg);
+            });
+    }
+
     public bool IsLeaderboardOpen => leaderboardOpen && leaderboardWindow != null && leaderboardWindow.gameObject.activeSelf;
+    public CharacterKind LeaderboardTabCharacter => leaderboardTabChar;
+
+    public void SelectLeaderboardTab(CharacterKind character)
+    {
+        leaderboardTabChar = character;
+        if (leaderboardCharTabs != null) Paint(leaderboardCharTabs, (int)character);
+        if (leaderboardWindow != null && leaderboardWindow.gameObject.activeSelf)
+            RefreshLeaderboardWindow();
+    }
 
     public void ToggleLeaderboardWindow() => SetLeaderboardOpen(!leaderboardOpen);
 
@@ -582,7 +934,10 @@ public sealed partial class SimulationView
         leaderboardOpen = open;
         if (leaderboardWindow == null) return;
         if (open)
+        {
             tooltip?.Hide();
+            if (app != null) leaderboardTabChar = app.CurrentCharacter;
+        }
         leaderboardWindow.gameObject.SetActive(open);
         if (open)
             RefreshLeaderboardWindow();
@@ -646,17 +1001,31 @@ public sealed partial class SimulationView
         return false;
     }
 
-    public void RefreshLeaderboardWindow()
+    public void RefreshLeaderboardWindow(CharacterKind? switchToChar = null)
     {
+        if (switchToChar.HasValue) leaderboardTabChar = switchToChar.Value;
+        if (leaderboardCharTabs != null) Paint(leaderboardCharTabs, (int)leaderboardTabChar);
         if (leaderboardListContent == null) return;
         for (int i = leaderboardListContent.childCount - 1; i >= 0; i--)
-            UnityEngine.Object.Destroy(leaderboardListContent.GetChild(i).gameObject);
+        {
+            var child = leaderboardListContent.GetChild(i).gameObject;
+            child.SetActive(false);
+            child.transform.SetParent(null, false);
+            if (Application.isPlaying) UnityEngine.Object.Destroy(child);
+            else UnityEngine.Object.DestroyImmediate(child);
+        }
 
-        var entries = ModelLibrary.ListLeaderboard();
+        var entries = ModelLibrary.ListLeaderboard(leaderboardTabChar);
+        string tabCharName = leaderboardTabChar == CharacterKind.Human ? "사람" : "테크뇽";
+        if (leaderboardResetBtn != null)
+        {
+            Caption(leaderboardResetBtn, $"{tabCharName} 기록 초기화");
+            leaderboardResetBtn.interactable = entries.Count > 0;
+        }
         if (entries.Count == 0)
         {
             Label(leaderboardListContent,
-                "아직 등록된 완주 기록이 없습니다.\n최종 장애물 달리기 완주 후 '리더보드에 저장'을 눌러 등록해 보세요.",
+                $"아직 등록된 {tabCharName} 완주 기록이 없습니다.\n{tabCharName} 캐릭터로 최종 장애물 달리기 완주 후 '리더보드에 저장'을 눌러 등록해 보세요.",
                 12, 0, muted, TextAnchor.MiddleCenter, lineSpacing: 1.35f);
         }
         else
@@ -717,10 +1086,17 @@ public sealed partial class SimulationView
 
                 var loadBtn = MakeButton(actRow, "모델 불러오기", () =>
                 {
-                    string feedback = app.LoadModelsFromLeaderboard(entry);
-                    leaderboardStatusText.text = feedback;
-                    leaderboardStatusText.color = new Color(.78f, .88f, 1f);
-                    RebuildLayout(leaderboardWindow);
+                    Confirm(
+                        $"'{entry.recordName}' 기록을 불러오시겠습니까?\n불러오면 현재 설정된 값들이 저장된 값으로 변경됩니다.",
+                        "불러오기",
+                        "취소",
+                        () =>
+                        {
+                            string feedback = app.LoadModelsFromLeaderboard(entry);
+                            leaderboardStatusText.text = feedback;
+                            leaderboardStatusText.color = new Color(.78f, .88f, 1f);
+                            RebuildLayout(leaderboardWindow);
+                        });
                 }, false, 28, fontSizeOverride: 12);
                 UiKit.StyleButton(loadBtn, false, customBase: new Color(.19f, .28f, .42f, 1f));
                 loadBtn.GetComponent<LayoutElement>().flexibleWidth = 1f;

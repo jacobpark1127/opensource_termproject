@@ -25,6 +25,17 @@ public static class DataFiles
         return value;
     }
 
+    public static bool Exists(string name) =>
+        File.Exists(Path.Combine(Application.persistentDataPath, "Technyong", name + ".json"));
+
+    public static bool Delete(string name)
+    {
+        string path = Path.Combine(Application.persistentDataPath, "Technyong", name + ".json");
+        if (!File.Exists(path)) return false;
+        File.Delete(path);
+        return true;
+    }
+
     public static bool ValidNumbers(float[] values, int size, float limit)
     {
         if (values == null || values.Length != size) return false;
@@ -90,6 +101,9 @@ public sealed class NavigationModel
     public int bins;
     public float[] parameters;
     public bool legacyAngles, cardinalOnly;
+    public bool hasTrainedWeights = true;
+    public bool hasSettings;
+    public SimulationView.NavigationPreferences savedSettings;
 
     public static NavigationModel Capture(LearningPolicy policy, LearningMethod method, ContinuousMap map,
         int maxSteps, bool legacy = false, bool onlyCardinal = false)
@@ -97,7 +111,8 @@ public sealed class NavigationModel
         var data = new NavigationModel
         {
             method = method, mapKey = map.MapKey(), maxSteps = maxSteps,
-            legacyAngles = legacy, cardinalOnly = onlyCardinal
+            legacyAngles = legacy, cardinalOnly = onlyCardinal,
+            hasTrainedWeights = true
         };
         if (policy is TabularPolicy table)
         {
@@ -108,9 +123,20 @@ public sealed class NavigationModel
         return data;
     }
 
+    public bool HasTrainedPolicy()
+    {
+        if (!hasTrainedWeights || parameters == null || parameters.Length == 0) return false;
+        try { Validate(); return true; }
+        catch { return false; }
+    }
+
+    public bool HasValidSettings() =>
+        hasSettings && savedSettings != null && savedSettings.version == 1 &&
+        savedSettings.values != null && savedSettings.values.Length == 10;
+
     public void Validate()
     {
-        if (version != 1 || space != "continuous-relative-v1" ||
+        if (!hasTrainedWeights || version != 1 || space != "continuous-relative-v1" ||
             !Enum.IsDefined(typeof(LearningMethod), method) || maxSteps < 1 || maxSteps > 500 ||
             string.IsNullOrEmpty(mapKey) || (method == LearningMethod.QLearning && (bins < 144 || bins > 16384)) ||
             !DataFiles.ValidNumbers(parameters, method == LearningMethod.QLearning ? bins * 8 : QNetwork.ParameterCount,

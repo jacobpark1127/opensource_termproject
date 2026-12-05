@@ -35,14 +35,8 @@ public sealed partial class SimulationApp : MonoBehaviour
         public double MovementSeconds;
         public int? Expanded;
         public MotorSimulation.NavigationMotion? Motion;
-    }
-
-    [Serializable]
-    sealed class ModelFile
-    {
-        public int version, input, hidden, output;
-        public bool cardinalOnly, legacyAngles;
-        public float[] parameters;
+        public bool IsDemoOnly;
+        public string DemoModelLabel;
     }
 
     const int HistoryPageSize = 25;
@@ -72,6 +66,7 @@ public sealed partial class SimulationApp : MonoBehaviour
     bool navEarlyStopped;
     string navEarlyStopReason = "";
     int navBatchEpisodes;
+    bool navDemoOnly;
 
     const int DefaultWindowWidth = 1440;
     const int DefaultWindowHeight = 900;
@@ -93,7 +88,6 @@ public sealed partial class SimulationApp : MonoBehaviour
     public CharacterKind CurrentCharacter { get; private set; } = CharacterKind.Technyong;
     public GameObject CharacterPrefab => characterPrefab;
     string Name => view.UsesLearning ? SimulationView.LearningNames[(int)view.Learning] : SimulationView.SearchNames[(int)view.Search];
-    string ModelPath => Path.Combine(Application.persistentDataPath, "dqn-model.json");
 
     void Start()
     {
@@ -152,7 +146,7 @@ public sealed partial class SimulationApp : MonoBehaviour
         var es = EventSystem.current;
         if (es == null || es.currentSelectedGameObject == null) return false;
         var input = es.currentSelectedGameObject.GetComponent<InputField>();
-        return input != null && input.isFocused;
+        return input != null && input.isFocused && !input.readOnly;
     }
 
     void InitializeDisplayWindow()
@@ -416,46 +410,149 @@ public sealed partial class SimulationApp : MonoBehaviour
 
     public void StartSimulation()
     {
-        if (!AppliedDimensions() || !TryNumber("speed", "이동 속도", .25f, 10f, out float speed)) return;
-        LearningSettings next = null;
-        if (view.UsesLearning)
-        {
-            if (!TrySettings(out next)) return;
-        }
+        if (view.UsesLearning) StartNavigationTraining();
+        else StartNavigationDemo();
+    }
 
+    public void StartNavigationTraining()
+    {
+        if (!view.UsesLearning)
+        {
+            StartNavigationDemo();
+            return;
+        }
+        if (!AppliedDimensions()) return;
+        float speed = Mathf.Clamp(view.NavigationPreviewSpeed, .25f, 10f);
+        if (!TrySettings(out var next)) return;
+
+        navDemoOnly = false;
         editing = false;
         ClearPolicy();
         world.Highlight(Map, -1);
         view.ShowRun(speed);
-        view.SetPanelCollapsed(!view.UsesLearning || !view.NavigationFullPlayback);
+        view.SetPanelCollapsed(!view.NavigationFullPlayback);
         UpdateComparison();
-        if (view.UsesLearning)
-        {
-            learningSettings = next;
-            navBatchEpisodes = next.Episodes;
-            navEarlyStopper = new NavigationEarlyStopper(
-                enabled: view.NavigationEarlyStopping && next.Episodes >= 20,
-                targetEpisodes: next.Episodes,
-                optimalDistance: OptimalVisibilityDistance());
-            navBestCheckpoint = null;
-            navEarlyStopped = false;
-            navEarlyStopReason = "";
-            navAccumulatedTrainingSeconds = 0;
 
-            policy = LearningPolicy.Create(view.Learning, next, Map);
-            before = Evaluate();
-            world.DrawPaths(before.Points, null);
-            view.InitialValues(ParameterText("초기 가중치와 편향", policy.Network?.Parameters));
-            isTraining = true;
-            view.TrainingControls(true, false);
-            UpdateTrainingView("학습 중");
-            UpdateControls(true);
-            running = StartCoroutine(Train(1));
+        learningSettings = next;
+        navBatchEpisodes = next.Episodes;
+        navEarlyStopper = new NavigationEarlyStopper(
+            enabled: view.NavigationEarlyStopping && next.Episodes >= 20,
+            targetEpisodes: next.Episodes,
+            optimalDistance: OptimalVisibilityDistance());
+        navBestCheckpoint = null;
+        navEarlyStopped = false;
+        navEarlyStopReason = "";
+        navAccumulatedTrainingSeconds = 0;
+
+        policy = LearningPolicy.Create(view.Learning, next, Map);
+        before = Evaluate();
+        world.DrawPaths(before.Points, null);
+        view.InitialValues(ParameterText("초기 가중치와 편향", policy.Network?.Parameters), policy.Network?.Parameters);
+        isTraining = true;
+        view.TrainingControls(true, false);
+        UpdateTrainingView("학습 중");
+        UpdateControls(true);
+        running = StartCoroutine(Train(1));
+    }
+
+    public void StartNavigationDemo()
+    {
+        if (!AppliedDimensions()) return;
+        float speed = Mathf.Clamp(view.NavigationPreviewSpeed, .25f, 10f);
+
+        if (!view.UsesLearning)
+        {
+            navDemoOnly = true;
+            editing = false;
+            ClearPolicy();
+            world.Highlight(Map, -1);
+            view.ShowRun(speed);
+            view.SetPanelCollapsed(true);
+            UpdateComparison();
+            RunSearch();
+            return;
+        }
+
+        // AI 학습 모드 시연 실행: 기본 추천 버전 또는 사용자 학습 버전
+        if (view.NavDemoSource == MotorSource.Prepared)
+        {
+            bool ok = RunningCourse.RecommendedAiRoute(Map, view.Learning, out var recPts, out _, CurrentCharacter);
+            var route = new Route { Reached = ok && recPts.Count >= 2, Attempts = Mathf.Max(0, recPts.Count - 1) };
+            route.Points.AddRange(recPts);
+            for (int i = 1; i < recPts.Count; i++)
+                route.Distance += Vector2.Distance(recPts[i - 1], recPts[i]);
+
+            navDemoOnly = true;
+            editing = false;
+            world.Highlight(Map, -1);
+            view.ShowRun(speed);
+            view.SetPanelCollapsed(true);
+            UpdateComparison();
+            world.DrawPaths(null, route.Points);
+            string label = $"{Name} · 기본 추천 버전";
+            var record = new RunRecord
+            {
+                Name = label,
+                Route = route,
+                IsDemoOnly = true,
+                DemoModelLabel = label
+            };
+            if (!route.Reached)
+            {
+                Complete(record);
+                return;
+            }
+            running = StartCoroutine(Animate(record));
+            return;
+        }
+
+        // 사용자 학습 버전 시연
+        if (!TryNavigationModel(out var navModel, out string err))
+        {
+            view.SettingsStatus("사용할 길찾기 AI 모델이 없습니다. '학습 시작'으로 학습하거나 '저장된 모델 목록에서 불러오기'로 선택하세요.");
+            return;
+        }
+
+        navDemoOnly = true;
+        editing = false;
+        world.Highlight(Map, -1);
+        view.ShowRun(speed);
+        view.SetPanelCollapsed(true);
+        UpdateComparison();
+
+        string modelLabel = $"{SimulationView.LearningNames[(int)navModel.method]} · {SelectedNavigationModelLabel}";
+        Route learnedRoute;
+        if (navModel.TryRoute(Map, out var pts, out string reason))
+        {
+            learnedRoute = new Route { Reached = true, Attempts = Mathf.Max(0, pts.Count - 1) };
+            learnedRoute.Points.AddRange(pts);
+            for (int i = 1; i < pts.Count; i++)
+                learnedRoute.Distance += Vector2.Distance(pts[i - 1], pts[i]);
         }
         else
         {
-            RunSearch();
+            learnedRoute = new Route { Reached = false, Attempts = Mathf.Max(0, pts.Count - 1) };
+            learnedRoute.Points.AddRange(pts);
+            for (int i = 1; i < pts.Count; i++)
+                learnedRoute.Distance += Vector2.Distance(pts[i - 1], pts[i]);
+            if (!string.IsNullOrEmpty(reason))
+                view.RunStatus(reason);
         }
+
+        world.DrawPaths(null, learnedRoute.Points);
+        var learnedRecord = new RunRecord
+        {
+            Name = modelLabel,
+            Route = learnedRoute,
+            IsDemoOnly = true,
+            DemoModelLabel = modelLabel
+        };
+        if (learnedRoute.Points.Count < 2)
+        {
+            Complete(learnedRecord);
+            return;
+        }
+        running = StartCoroutine(Animate(learnedRecord));
     }
 
     bool TryNumber(string key, string label, float minimum, float maximum, out float value)
@@ -867,7 +964,7 @@ public sealed partial class SimulationApp : MonoBehaviour
         if (ready) RememberNavigation();
         view.TrainingControls(false, false);
         UpdateTrainingView(status);
-        view.TrainedValues(ParameterText("현재 가중치와 편향", policy.Network?.Parameters));
+        view.TrainedValues(ParameterText("현재 가중치와 편향", policy.Network?.Parameters), policy.Network?.Parameters);
     }
 
     PolicyState Observe(Vector2 position) => Map.Observe(position, legacyAngles, policy.Network != null);
@@ -903,7 +1000,8 @@ public sealed partial class SimulationApp : MonoBehaviour
             route.Distance += Vector2.Distance(found.Path[i - 1], found.Path[i]);
         var record = new RunRecord
         {
-            Name = Name, Route = route, Expanded = found.Expanded, SearchMilliseconds = timer.Elapsed.TotalMilliseconds
+            Name = Name, Route = route, Expanded = found.Expanded, SearchMilliseconds = timer.Elapsed.TotalMilliseconds,
+            IsDemoOnly = true, DemoModelLabel = $"일반 탐색 · {Name}"
         };
         world.DrawPaths(null, route.Points);
         if (!route.Reached)
@@ -928,6 +1026,14 @@ public sealed partial class SimulationApp : MonoBehaviour
     {
         if (running != null) return;
         view.HideNavigationResultModal();
+        if (navDemoOnly)
+        {
+            motor.Close();
+            world.gameObject.SetActive(true);
+            world.Place(Map.Start);
+            StartNavigationDemo();
+            return;
+        }
         if (view.UsesLearning)
         {
             if (ready) Demonstrate();
@@ -993,8 +1099,9 @@ public sealed partial class SimulationApp : MonoBehaviour
         UpdateComparison();
 
         bool isLearningRun = !record.Expanded.HasValue;
+        bool isDemoOnly = record.IsDemoOnly || navDemoOnly;
         float recentRate = recent.Count > 0 ? (100f * recentGoals / recent.Count) : 0f;
-        bool canContinue = isLearningRun && !loaded && policy != null && learningSettings != null;
+        bool canContinue = isLearningRun && !isDemoOnly && !loaded && policy != null && learningSettings != null;
         int continueEp = canContinue ? ComputeNavContinueEpisodes() : 0;
         view.ShowNavigationResultModal(new NavigationResultSummary(
             isLearning: isLearningRun,
@@ -1012,12 +1119,14 @@ public sealed partial class SimulationApp : MonoBehaviour
             loadedModel: loaded,
             searchMilliseconds: record.SearchMilliseconds,
             expandedNodes: record.Expanded,
-            canSave: isLearningRun && ready && policy != null,
+            canSave: isLearningRun && !isDemoOnly && ready && policy != null,
             alreadySaved: navModelSaved,
             earlyStopped: navEarlyStopped,
             earlyStopReason: navEarlyStopReason,
             canContinue: canContinue,
-            continueEpisodes: continueEp));
+            continueEpisodes: continueEp,
+            isDemoOnly: isDemoOnly,
+            demoModelLabel: record.DemoModelLabel ?? record.Name));
     }
 
     string FormatRecord(RunRecord record, string heading)
@@ -1102,7 +1211,7 @@ public sealed partial class SimulationApp : MonoBehaviour
 
     static string ParameterText(string title, float[] values) => QNetwork.FormatFull(title, values);
 
-    void UpdateControls(bool busy) => view.Controls(view.UsesLearning, view.Learning == LearningMethod.Dqn, busy, ready);
+    void UpdateControls(bool busy) => view.Controls(view.UsesLearning, busy, ready);
 
     public void Stop()
     {
@@ -1158,8 +1267,8 @@ public sealed partial class SimulationApp : MonoBehaviour
         recent.Clear();
         recentGoals = historyStart = currentEpisode = lastShownEpisode = 0;
         ShowHistory();
-        view.InitialValues("");
-        view.TrainedValues("");
+        view.InitialValues("", null);
+        view.TrainedValues("", null);
     }
 
     public void BackToSettings()
@@ -1174,100 +1283,4 @@ public sealed partial class SimulationApp : MonoBehaviour
     }
 
     bool loaded, legacyCardinalOnly, legacyAngles;
-
-    public void Save()
-    {
-        if (running != null || !ready || !(policy is DqnTrainer dqn)) return;
-        try
-        {
-            var model = new ModelFile { version = 3, input = QNetwork.Input, hidden = QNetwork.Hidden, legacyAngles = legacyAngles,
-                output = QNetwork.Output, cardinalOnly = legacyCardinalOnly, parameters = dqn.Network.Parameters };
-            File.WriteAllText(ModelPath, JsonUtility.ToJson(model, true));
-            view.RunStatus("DQN 저장 완료.\n" + ModelPath);
-        }
-        catch (Exception ex) { view.RunStatus("DQN 저장 실패. " + ex.Message); }
-    }
-
-    public void OpenSavedDqn()
-    {
-        if (!AppliedDimensions() || !TryNumber("speed", "이동 속도", .25f, 10f, out float speed) ||
-            !TryInteger("steps", "최대 이동 횟수", 500, out int steps)) return;
-        if (!ReadSavedModel(out var model, out var parameters, view.SettingsStatus)) return;
-        editing = false;
-        world.Highlight(Map, -1);
-        view.ShowRun(speed);
-        UpdateComparison();
-        InstallModel(model, parameters, steps);
-    }
-
-    public void Load()
-    {
-        if (running != null) return;
-        if (!TryInteger("steps", "최대 이동 횟수", 500, out int maxSteps))
-        {
-            view.RunStatus("설정에서 최대 이동 횟수를 1~500 사이로 지정하세요.");
-            return;
-        }
-        if (ReadSavedModel(out var model, out var parameters, view.RunStatus))
-            InstallModel(model, parameters, maxSteps);
-    }
-
-    bool ReadSavedModel(out ModelFile model, out float[] parameters, Action<string> status)
-    {
-        model = null;
-        parameters = null;
-        try
-        {
-            model = JsonUtility.FromJson<ModelFile>(File.ReadAllText(ModelPath));
-            parameters = ReadParameters(model);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            status("DQN 불러오기 실패. " + ex.Message);
-            return false;
-        }
-    }
-
-    void InstallModel(ModelFile model, float[] parameters, int maxSteps)
-    {
-        ClearPolicy();
-        motor.Close();
-        world.gameObject.SetActive(true);
-        learningSettings = new LearningSettings { MaxSteps = maxSteps, InitialParameters = parameters };
-
-        legacyCardinalOnly = model.version == 1 || model.cardinalOnly;
-        legacyAngles = model.version < 3 || model.legacyAngles || legacyCardinalOnly;
-        policy = new DqnTrainer(learningSettings, new System.Random(), legacyAngles,
-            legacyCardinalOnly ? 4 : QNetwork.Output);
-        ready = loaded = true;
-        RememberNavigation();
-        lastRoute = Evaluate();
-        world.Place(Map.Start);
-        world.DrawPaths(null, lastRoute.Points);
-        view.TrainedValues(ParameterText("불러온 가중치와 편향", policy.Network.Parameters));
-        UpdateTrainingView(legacyAngles
-            ? $"이전 DQN의 월드 기준 {(legacyCardinalOnly ? 4 : 8)}방향을 새 공간에서 시연합니다."
-            : "DQN을 불러왔습니다. 학습된 AI 시연을 눌러 이동을 확인하세요.");
-        UpdateControls(false);
-    }
-
-    static float[] ReadParameters(ModelFile model)
-    {
-        if (model?.parameters == null || model.hidden != QNetwork.Hidden ||
-            model.parameters.Any(p => float.IsNaN(p) || float.IsInfinity(p) || Mathf.Abs(p) > 1000000f))
-            throw new InvalidDataException("모델 가중치가 유효하지 않습니다.");
-        if ((model.version == 2 || model.version == 3) && model.input == QNetwork.Input && model.output == QNetwork.Output &&
-            model.parameters.Length == QNetwork.ParameterCount) return model.parameters;
-        if (model.version != 1 || model.input != 8 || model.output != 4 || model.parameters.Length != 212)
-            throw new InvalidDataException("지원하지 않는 모델 구조입니다.");
-
-        var converted = new float[QNetwork.ParameterCount];
-        Array.Copy(model.parameters, converted, 8 * QNetwork.Hidden);
-        Array.Copy(model.parameters, 128, converted, QNetwork.HiddenBias, QNetwork.Hidden);
-        for (int j = 0; j < QNetwork.Hidden; j++)
-            Array.Copy(model.parameters, 144 + j * 4, converted, QNetwork.OutputWeights + j * QNetwork.Output, 4);
-        Array.Copy(model.parameters, 208, converted, QNetwork.OutputBias, 4);
-        return converted;
-    }
 }

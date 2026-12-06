@@ -152,7 +152,7 @@ public static class RunningCourse
                     if (method == LearningMethod.QLearning) shaped -= .15f;
                 }
                 bool done = reached || step == settings.MaxSteps;
-                policy.Observe(obs, action, shaped, nextObs, done);
+                policy.Observe(obs, action, shaped, nextObs, done, reached);
                 obs = nextObs;
                 pos = next;
                 if (done) break;
@@ -397,8 +397,12 @@ public static class RunningCourse
             }
         }
 
-        if (bestRoute == null && hurdleIndices.Count > 1)
-            TryChainHurdles(map, hurdleIndices, method, character, out bestRoute, out bestCrossings);
+        if (bestRoute == null && hurdleIndices.Count > 1 &&
+            TryChainHurdles(map, hurdleIndices, method, character, out var chainedRoute, out var chainedCrossings))
+        {
+            bestRoute = chainedRoute;
+            bestCrossings = chainedCrossings;
+        }
 
         if (bestRoute == null) return false;
         route = bestRoute;
@@ -426,17 +430,31 @@ public static class RunningCourse
             if (!map.PointClearIgnoring(approach, hi) || !map.PointClearIgnoring(exit, hi) ||
                 !map.SegmentClearIgnoring(approach, exit, hi)) return false;
 
-            Vector2 entryTarget = map.PointClear(align) && map.SegmentClearIgnoring(align, approach, hi) ? align : preLaunch;
+            Vector2 entryTarget = map.PointClear(align) && map.SegmentClearIgnoring(align, approach, hi) ? align :
+                (map.PointClear(preLaunch) && map.SegmentClearIgnoring(preLaunch, approach, hi) ? preLaunch : approach);
+            List<Vector2> seg;
             var segMap = MapData.Capture(map).Restore();
-            if (!segMap.RestoreEndpoints(current, entryTarget)) return false;
-            var seg = VisibilitySearch.Find(segMap, method, CourseCornerPadding).Path;
+            if (segMap.RestoreEndpoints(current, entryTarget))
+                seg = VisibilitySearch.Find(segMap, method, CourseCornerPadding).Path;
+            else if (entryTarget == approach && map.SegmentClearIgnoring(current, approach, hi))
+                seg = new List<Vector2> { current, approach };
+            else
+                return false;
             if (seg.Count < 2) return false;
 
             if (route.Count == 0) route.AddRange(seg);
             else for (int k = 1; k < seg.Count; k++) route.Add(seg[k]);
 
-            int launchIndex = route.Count;
-            route.Add(approach);
+            int launchIndex;
+            if (entryTarget != approach)
+            {
+                launchIndex = route.Count;
+                route.Add(approach);
+            }
+            else
+            {
+                launchIndex = route.Count - 1;
+            }
             route.Add(exit);
             crossings.Add(new HurdleCrossing(hi, launchIndex, hurdle.Position, dir, approach, exit));
             current = exit;

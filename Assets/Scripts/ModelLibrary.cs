@@ -1282,7 +1282,10 @@ public static class ModelLibrary
         }
     }
 
-    static int CountMotorCategoryData(MotorTask task)
+    public static int CountSavedMotorData(MotorTask task, CharacterKind character) =>
+        CountMotorCategoryData(task, character);
+
+    static int CountMotorCategoryData(MotorTask task, CharacterKind? character = null)
     {
         var category = task == MotorTask.Walk ? ModelCategory.Walk : ModelCategory.Jump;
         var idx = LoadIndex();
@@ -1291,6 +1294,7 @@ public static class ModelLibrary
         foreach (var e in idx.entries)
         {
             if (e == null || e.category != category) continue;
+            if (character.HasValue && e.character != character.Value) continue;
             if (!File.Exists(SafeRelativePath(e.fileName))) continue;
             count++;
             if (e.hasModel)
@@ -1301,12 +1305,27 @@ public static class ModelLibrary
         }
 
         // 통합 인덱스에 없는 단독 레거시 모델 파일(walk-model-* / jump-model-*) 카운트
-        if (!hasTechModel && File.Exists(SafeRelativePath(LegacyMotorFileName(task, CharacterKind.Technyong)))) count++;
-        if (!hasHumanModel && File.Exists(SafeRelativePath(LegacyMotorFileName(task, CharacterKind.Human)))) count++;
+        if ((!character.HasValue || character.Value == CharacterKind.Technyong) &&
+            !hasTechModel && File.Exists(SafeRelativePath(LegacyMotorFileName(task, CharacterKind.Technyong)))) count++;
+        if ((!character.HasValue || character.Value == CharacterKind.Human) &&
+            !hasHumanModel && File.Exists(SafeRelativePath(LegacyMotorFileName(task, CharacterKind.Human)))) count++;
 
         // 레거시 설정 파일(settings-Walk-*.json / settings-Jump-*.json) 카운트
         string taskToken = task == MotorTask.Walk ? "Walk" : "Jump";
-        count += FindMatchingRootFiles($"settings-{taskToken}-*.json", $"settings-{taskToken.ToLowerInvariant()}-*.json").Count;
+        if (character.HasValue)
+        {
+            string charToken = character.Value == CharacterKind.Human ? "Human" : "Technyong";
+            string charLower = charToken.ToLowerInvariant();
+            count += FindMatchingRootFiles(
+                $"settings-{taskToken}-{charToken}.json",
+                $"settings-{taskToken}-{charLower}.json",
+                $"settings-{taskToken.ToLowerInvariant()}-{charToken}.json",
+                $"settings-{taskToken.ToLowerInvariant()}-{charLower}.json").Count;
+        }
+        else
+        {
+            count += FindMatchingRootFiles($"settings-{taskToken}-*.json", $"settings-{taskToken.ToLowerInvariant()}-*.json").Count;
+        }
         return count;
     }
 
@@ -1347,9 +1366,10 @@ public static class ModelLibrary
     }
 
     /// <summary>
-    /// 걷기 또는 점프 카테고리의 통합 저장 항목(모델·설정)과 레거시 파일을 모두 삭제한다.
+    /// 걷기 또는 점프 카테고리의 통합 저장 항목(모델·설정)과 레거시 파일을 삭제한다.
+    /// character가 지정되면 해당 캐릭터 항목만 정리하고, null이면 전체 캐릭터를 정리한다.
     /// </summary>
-    public static int ClearMotorCategory(MotorTask task)
+    public static int ClearMotorCategory(MotorTask task, CharacterKind? character = null)
     {
         var category = task == MotorTask.Walk ? ModelCategory.Walk : ModelCategory.Jump;
         var idx = LoadIndex();
@@ -1360,6 +1380,7 @@ public static class ModelLibrary
         {
             var e = idx.entries[i];
             if (e == null || e.category != category) continue;
+            if (character.HasValue && e.character != character.Value) continue;
             if (e.hasModel)
             {
                 if (e.character == CharacterKind.Human) hasHumanModel = true;
@@ -1377,10 +1398,27 @@ public static class ModelLibrary
         string techLegacy = SafeRelativePath(LegacyMotorFileName(task, CharacterKind.Technyong));
         string humanLegacy = SafeRelativePath(LegacyMotorFileName(task, CharacterKind.Human));
 
-        foreach (string path in FindMatchingRootFiles(
-            $"{prefix}*.json",
-            $"settings-{taskToken}-*.json",
-            $"settings-{taskToken.ToLowerInvariant()}-*.json"))
+        List<string> legacyTargets;
+        if (character.HasValue)
+        {
+            string charToken = character.Value == CharacterKind.Human ? "Human" : "Technyong";
+            string charLower = charToken.ToLowerInvariant();
+            legacyTargets = FindMatchingRootFiles(
+                $"{prefix}{charLower}.json",
+                $"settings-{taskToken}-{charToken}.json",
+                $"settings-{taskToken}-{charLower}.json",
+                $"settings-{taskToken.ToLowerInvariant()}-{charToken}.json",
+                $"settings-{taskToken.ToLowerInvariant()}-{charLower}.json");
+        }
+        else
+        {
+            legacyTargets = FindMatchingRootFiles(
+                $"{prefix}*.json",
+                $"settings-{taskToken}-*.json",
+                $"settings-{taskToken.ToLowerInvariant()}-*.json");
+        }
+
+        foreach (string path in legacyTargets)
         {
             bool isMirroredTech = hasTechModel && string.Equals(path, techLegacy, StringComparison.OrdinalIgnoreCase);
             bool isMirroredHuman = hasHumanModel && string.Equals(path, humanLegacy, StringComparison.OrdinalIgnoreCase);

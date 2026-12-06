@@ -59,6 +59,13 @@ public static class CoreUnitTests
             ("ModelLibrary_LeaderboardEvictionDetectionAndBackup", TestLeaderboardEvictionAndBackup),
             ("ModelLibrary_LeaderboardExportSurvivesResetAndReload", TestLeaderboardExportSurvivesReset),
             ("ModelLibrary_PreparedLeaderboardExportWalkJumpAndMap", TestPreparedLeaderboardExport),
+            ("MotorOptimizer_OddResumePairAlignmentAndPreUpdateBestCenter", TestMotorOptimizerOddResumeAndBestCenter),
+            ("NavigationPolicy_MethodPreservedAcrossUiTabSwitch", TestNavigationPolicyMethodPreserved),
+            ("RunningCourse_MultiHurdleChainFallsBackToApproach", TestMultiHurdleChainFallbackToApproach),
+            ("LearningPolicy_LowGoalRewardUsesReachedFlag", TestLowGoalRewardReachedFlag),
+            ("ContinuousMap_BoundaryAdjacentGoalPotentialAndObserve", TestBoundaryAdjacentGoalPotentialAndObserve),
+            ("ModelLibrary_CharacterScopedMotorCategoryReset", TestCharacterScopedMotorReset),
+            ("SimulationView_WeightsAutoCloseWhenShowWeightsInactive", TestWeightsAutoCloseNoNre),
         };
 
         passed = 0;
@@ -199,7 +206,7 @@ public static class CoreUnitTests
                 float reward = moved ? (reached ? settings.GoalReward : settings.MoveReward) : settings.CollisionPenalty;
                 var nextObs = moved ? map.Observe(next, false, policy.Network != null) : obs;
                 bool done = reached || step == 39;
-                policy.Observe(obs, action, reward, nextObs, done);
+                policy.Observe(obs, action, reward, nextObs, done, reached);
                 pos = next;
                 obs = nextObs;
                 if (done)
@@ -389,7 +396,7 @@ public static class CoreUnitTests
                     if (method == LearningMethod.QLearning) shaped -= .15f;
                 }
                 bool done = reached || step == settings.MaxSteps - 1;
-                policy.Observe(obs, action, shaped, nextObs, done);
+                policy.Observe(obs, action, shaped, nextObs, done, reached);
                 obs = nextObs;
                 pos = next;
                 if (done) break;
@@ -1590,6 +1597,386 @@ public static class CoreUnitTests
                 CopyDirectoryRecursive(backupDir, root);
                 Directory.Delete(backupDir, true);
             }
+        }
+    }
+
+    static void TestMotorOptimizerOddResumeAndBestCenter()
+    {
+        var cfg = MotorSettings.Recommended(MotorTask.Walk, CharacterKind.Technyong);
+        cfg.rate = 0.25f;
+        cfg.initial = MotorPolicy.CreateRecommendedParameters(MotorTask.Walk, CharacterKind.Technyong);
+        cfg.manual = true;
+        var opt = new MotorOptimizer(cfg);
+
+        // 1. 평가 직전 center(c0)가 TrackBest에 기록되고, Observe로 center가 c1으로 갱신되어도 BestCenter는 c0를 유지해야 함
+        float[] c0 = opt.Model(MotorTask.Walk, CharacterKind.Technyong).weights;
+        Assert(opt.IsPositiveNext && !opt.HasBestCenter, "Fresh optimizer must start on positive rollout with no tracked best.");
+
+        float[] p1Pos = opt.Candidate();
+        opt.Observe(30f);
+        Assert(!opt.IsPositiveNext && opt.Pairs == 0, "After 1st rollout, optimizer must await negative rollout.");
+
+        float[] p1Neg = opt.Candidate();
+        // +noise / -noise 대칭 검증 (클램프 범위 내)
+        for (int i = 0; i < c0.Length; i++)
+        {
+            if (Mathf.Abs(p1Pos[i]) < 9.9f && Mathf.Abs(p1Neg[i]) < 9.9f)
+                Assert(Mathf.Abs(0.5f * (p1Pos[i] + p1Neg[i]) - c0[i]) < 1e-4f,
+                    $"Pair 1 candidates must be symmetric around c0 at index {i}.");
+        }
+
+        // 수정된 호출 순서: Observe 전에 평가된 center(c0)를 TrackBest로 기록한 뒤 Observe로 c1 갱신
+        opt.TrackBest(20f, pairSucceededWithoutFall: true);
+        opt.Observe(10f);
+        Assert(opt.Pairs == 1 && opt.IsPositiveNext && opt.HasBestCenter, "Pair 1 completion state mismatch.");
+
+        float[] c1 = opt.Model(MotorTask.Walk, CharacterKind.Technyong).weights;
+        Assert(!ArraysEqual(c0, c1, 1e-6f), "Pair 1 Observe must update center from c0 to c1.");
+        Assert(ArraysEqual(opt.BestCenter, c0, 1e-6f),
+            "BestCenter must store pre-update evaluated center c0, not unevaluated c1.");
+
+        // 2. 홀수(3번째) 에피소드 실행 후 중지 -> ResetPendingPair() 호출 시 다음 쌍의 (+noise/-noise) 짝이 정확히 맞아야 함
+        opt.Candidate();
+        opt.Observe(5f);
+        Assert(!opt.IsPositiveNext && opt.Pairs == 1, "Odd episode must leave optimizer waiting for negative rollout.");
+
+        opt.ResetPendingPair();
+        Assert(opt.IsPositiveNext && opt.Pairs == 1, "ResetPendingPair must restore IsPositiveNext=true without altering Pairs.");
+
+        float[] centerBeforePair2 = opt.Model(MotorTask.Walk, CharacterKind.Technyong).weights;
+        float[] p2Pos = opt.Candidate();
+        opt.Observe(-5f);
+        float[] p2Neg = opt.Candidate();
+        for (int i = 0; i < centerBeforePair2.Length; i++)
+        {
+            if (Mathf.Abs(p2Pos[i]) < 9.9f && Mathf.Abs(p2Neg[i]) < 9.9f)
+                Assert(Mathf.Abs(0.5f * (p2Pos[i] + p2Neg[i]) - centerBeforePair2[i]) < 1e-4f,
+                    $"Post-resume pair candidates must be symmetric around current center at index {i}.");
+        }
+
+        // 나쁜 보상으로 Pair 2 완료 -> center는 더 나쁜 c2로 이동하지만 BestCenter는 여전히 c0 유지
+        opt.TrackBest(-15f, pairSucceededWithoutFall: false);
+        opt.Observe(-25f);
+        Assert(opt.Pairs == 2 && opt.IsPositiveNext, "Pair 2 must complete cleanly after odd-episode resume.");
+        float[] c2 = opt.Model(MotorTask.Walk, CharacterKind.Technyong).weights;
+        Assert(!ArraysEqual(c2, c0, 1e-6f), "Pair 2 should move center away from c0.");
+
+        // 3. 정상 종료 시 RestoreBestCenter() 호출하면 최고 평가 가중치(c0)가 정확히 복원되어야 함
+        opt.RestoreBestCenter();
+        float[] restored = opt.Model(MotorTask.Walk, CharacterKind.Technyong).weights;
+        Assert(ArraysEqual(restored, c0, 1e-6f), "RestoreBestCenter must restore evaluated best center c0.");
+    }
+
+    static void TestNavigationPolicyMethodPreserved()
+    {
+        var map = ContinuousMap.ExampleMaze();
+        var qPol = LearningPolicy.Create(LearningMethod.QLearning, LearningSettings.Recommended(LearningMethod.QLearning), map, new System.Random(11));
+        var dqnPol = LearningPolicy.Create(LearningMethod.Dqn, LearningSettings.Recommended(LearningMethod.Dqn), map, new System.Random(22));
+        var rePol = LearningPolicy.Create(LearningMethod.Reinforce, LearningSettings.Recommended(LearningMethod.Reinforce), map, new System.Random(33));
+
+        Assert(qPol.Method == LearningMethod.QLearning, "TabularPolicy.Method must be QLearning.");
+        Assert(dqnPol.Method == LearningMethod.Dqn, "DqnTrainer.Method must be Dqn.");
+        Assert(rePol.Method == LearningMethod.Reinforce, "ReinforcePolicy.Method must be Reinforce.");
+
+        // 잘못된 UI 알고리즘을 넘겨도 NavigationModel.Capture가 실제 policy.Method를 보존하고 Validate 통과해야 함
+        var capDqn = NavigationModel.Capture(dqnPol, LearningMethod.QLearning, map, 240);
+        capDqn.Validate();
+        Assert(capDqn.method == LearningMethod.Dqn, $"DQN capture must preserve Dqn method, got {capDqn.method}.");
+
+        var capRe = NavigationModel.Capture(rePol, LearningMethod.Dqn, map, 240);
+        capRe.Validate();
+        Assert(capRe.method == LearningMethod.Reinforce, $"REINFORCE capture must preserve Reinforce method, got {capRe.method}.");
+
+        var capQ = NavigationModel.Capture(qPol, LearningMethod.Reinforce, map, 220);
+        capQ.Validate();
+        Assert(capQ.method == LearningMethod.QLearning, $"Q-learning capture must preserve QLearning method, got {capQ.method}.");
+
+        // SimulationApp UI 탭 전환 시뮬레이션: DQN 학습 완료 후 UI만 Q-learning으로 바꿔도 모델 저장은 DQN, 설정 저장은 Q-learning 설정 전용으로 분리
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_NavMethodTest_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        GameObject host = null;
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            host = new GameObject("NavMethodTestHost");
+            var app = host.AddComponent<SimulationApp>();
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+            typeof(SimulationApp).GetMethod("Start", flags).Invoke(app, null);
+            var view = (SimulationView)typeof(SimulationApp).GetField("view", flags).GetValue(app);
+
+            app.OpenNavigation();
+            var navMap = app.CurrentNavigationMap;
+            var dqnCfg = LearningSettings.Recommended(LearningMethod.Dqn);
+            var trainedDqn = LearningPolicy.Create(LearningMethod.Dqn, dqnCfg, navMap, new System.Random(55));
+            typeof(SimulationApp).GetField("policy", flags).SetValue(app, trainedDqn);
+            typeof(SimulationApp).GetField("policyMethod", flags).SetValue(app, trainedDqn.Method);
+            typeof(SimulationApp).GetField("learningSettings", flags).SetValue(app, dqnCfg);
+            typeof(SimulationApp).GetField("ready", flags).SetValue(app, true);
+
+            // UI 탭만 Q-learning으로 전환
+            view.UseLearningMethod(LearningMethod.QLearning);
+            Assert(view.Learning == LearningMethod.QLearning, "UI should now show QLearning.");
+            Assert(app.SuggestNavigationModelName().Contains("DQN"),
+                $"SuggestNavigationModelName must reflect actual DQN policy, got {app.SuggestNavigationModelName()}.");
+
+            // 1) 모델 저장(SaveNavigationNamed) -> 실제 DQN으로 저장되고 Validate 통과
+            Assert(app.SaveNavigationNamed("UiSwitched_DqnModel", overwrite: true, out string saveMsg),
+                $"SaveNavigationNamed failed after UI switch: {saveMsg}");
+            var savedModelEntry = ModelLibrary.ListUnifiedNavigationEntries(requireTrainedModel: true)
+                .Find(e => e.name == "UiSwitched_DqnModel");
+            Assert(savedModelEntry != null && savedModelEntry.navMethod == LearningMethod.Dqn,
+                "Saved model entry must record actual Dqn method.");
+            var loadedModel = ModelLibrary.LoadNavigationModel(savedModelEntry);
+            loadedModel.Validate();
+            Assert(loadedModel.method == LearningMethod.Dqn && loadedModel.savedSettings.learning == LearningMethod.Dqn,
+                "Loaded model and bundled settings must preserve actual Dqn method.");
+
+            // 2) 불일치 상태(UI=QLearning, policy=DQN)에서 설정 저장(SaveNavigationSettingsNamed) -> DQN 가중치를 오첨부하지 않고 QLearning 설정만 저장
+            Assert(app.SaveNavigationSettingsNamed("UiSwitched_QSettingsOnly", overwrite: true, out string setMsg),
+                $"SaveNavigationSettingsNamed failed: {setMsg}");
+            var savedSetEntry = ModelLibrary.ListUnifiedNavigationEntries(requireTrainedModel: false)
+                .Find(e => e.name == "UiSwitched_QSettingsOnly");
+            Assert(savedSetEntry != null && !savedSetEntry.hasModel && savedSetEntry.navMethod == LearningMethod.QLearning,
+                "Settings saved while UI mismatches policy must not attach mismatched DQN weights.");
+
+            // 3) UI를 다시 DQN으로 맞춘 뒤 설정 저장 -> 일치하므로 DQN 모델 첨부됨
+            view.UseLearningMethod(LearningMethod.Dqn);
+            Assert(app.SaveNavigationSettingsNamed("UiMatched_DqnSettings", overwrite: true, out _),
+                "SaveNavigationSettingsNamed failed when UI matches policy.");
+            var matchedEntry = ModelLibrary.ListUnifiedNavigationEntries(requireTrainedModel: false)
+                .Find(e => e.name == "UiMatched_DqnSettings");
+            Assert(matchedEntry != null && matchedEntry.hasModel && matchedEntry.navMethod == LearningMethod.Dqn,
+                "Settings saved when UI matches policy must attach the trained DQN model.");
+        }
+        finally
+        {
+            if (host != null) UnityEngine.Object.DestroyImmediate(host);
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestMultiHurdleChainFallbackToApproach()
+    {
+        // 양쪽 벽으로 막혀 2개의 허들을 반드시 연속 통과(TryChainHurdles)해야 하는 10x16 코스 구성
+        var map = new ContinuousMap(10, 16);
+        Assert(map.TryEndpoint(new Vector2(3.9f, 5.45f), true, out _), "Start endpoint failed.");
+        Assert(map.TryEndpoint(new Vector2(5f, 14.5f), false, out _), "Goal endpoint failed.");
+
+        // 1번 허들(y=6.0) 양옆을 벽으로 막음
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(1.74f, 6.0f), 0f, 1.08f), out _), "H1 left wall failed.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(8.26f, 6.0f), 0f, 1.08f), out _), "H1 right wall failed.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Hurdle, new Vector2(5f, 6.0f), 0f, 1f), out _), "H1 hurdle failed.");
+
+        // 2번 허들(y=11.0) 양옆도 벽으로 막음 -> 단일 허들 경로 불가능, 반드시 TryChainHurdles 실행
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(1.74f, 11.0f), 0f, 1.08f), out _), "H2 left wall failed.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(8.26f, 11.0f), 0f, 1.08f), out _), "H2 right wall failed.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Hurdle, new Vector2(5f, 11.0f), 0f, 1f), out _), "H2 hurdle failed.");
+
+        // 1번 허들의 align과 preLaunch를 모두 막되 approach만 열어 두는 장애물 배치
+        var h1 = map.Obstacles[2];
+        float halfD = h1.HalfSize.y;
+        Vector2 approach = h1.ToWorld(new Vector2(0f, -(halfD + .155f)));
+        Vector2 align = h1.ToWorld(new Vector2(0f, -(halfD + .155f + 1.35f)));
+        Vector2 preLaunch = h1.ToWorld(new Vector2(0f, -(halfD + ContinuousMap.Radius + .06f)));
+
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Crate, align, 0f, 0.7f), out _), "Align blocker failed.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Column, preLaunch + new Vector2(0.30f, -0.42f), 0f, 0.55f), out _), "PreLaunch blocker failed.");
+
+        // 실제로 align과 preLaunch가 막히고 approach가 열렸는지 사전 검증
+        Assert(!map.PointClear(align), "Test setup expected align to be blocked.");
+        Assert(!map.PointClear(preLaunch), "Test setup expected preLaunch to be blocked.");
+        Assert(map.PointClearIgnoring(approach, 2), "Test setup expected approach to remain clear.");
+
+        bool ok = RunningCourse.PreparedRoute(map, SearchMethod.AStar, out var route, out var crossings, CharacterKind.Technyong);
+        Assert(ok && crossings.Count == 2, $"TryChainHurdles must succeed via approach fallback, ok={ok}, crossings={crossings.Count}.");
+        Assert(Vector2.Distance(route[crossings[0].LaunchWaypointIndex], crossings[0].Approach) < 1e-4f,
+            "LaunchWaypointIndex must point to exact approach waypoint.");
+        // approach 중복 추가 없음 확인
+        for (int i = 1; i < route.Count; i++)
+            Assert(Vector2.Distance(route[i - 1], route[i]) > 1e-4f, $"Duplicate consecutive waypoint found at index {i}.");
+    }
+
+    static void TestLowGoalRewardReachedFlag()
+    {
+        var map = new ContinuousMap(8, 8);
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+
+        // 1) GoalReward = 5f (<= 10f) 환경에서 DQN / REINFORCE가 reached=true로 goalReplay에 성공 궤적을 저장해야 함
+        foreach (var method in new[] { LearningMethod.Dqn, LearningMethod.Reinforce })
+        {
+            var cfg = LearningSettings.Recommended(method);
+            cfg.GoalReward = 5f;
+            var polReached = LearningPolicy.Create(method, cfg, map, new System.Random(101));
+            var polNotReached = LearningPolicy.Create(method, cfg, map, new System.Random(101));
+
+            var s0 = map.Observe(map.Start, false, true);
+            var s1 = map.Observe(map.Goal, false, true);
+            var act = new Steering(0, 0f);
+
+            polReached.Observe(s0, act, 5f, s1, terminal: true, reached: true);
+            polNotReached.Observe(s0, act, 5f, s1, terminal: true, reached: false);
+
+            int gcReached = (int)polReached.GetType().GetField("goalCount", flags).GetValue(polReached);
+            int gcNotReached = (int)polNotReached.GetType().GetField("goalCount", flags).GetValue(polNotReached);
+            Assert(gcReached > 0, $"{method} must populate goalReplay when reached=true even with GoalReward=5.");
+            Assert(gcNotReached == 0, $"{method} must NOT populate goalReplay when reached=false.");
+        }
+
+        // 2) Q-learning(TabularPolicy)도 GoalReward=5f, reached=true일 때 epReached=true 및 풀스케일 역방향 백업이 동작해야 함
+        var qCfg = LearningSettings.Recommended(LearningMethod.QLearning);
+        qCfg.GoalReward = 5f;
+        var qReached = LearningPolicy.Create(LearningMethod.QLearning, qCfg, map, new System.Random(202));
+        var qNotReached = LearningPolicy.Create(LearningMethod.QLearning, qCfg, map, new System.Random(202));
+
+        var qs0 = map.Observe(new Vector2(2f, 2f), false, false);
+        var qs1 = map.Observe(new Vector2(2.5f, 2f), false, false);
+        var qs2 = map.Observe(map.Goal, false, false);
+        var qAct = new Steering(0, 0f);
+
+        qReached.Observe(qs0, qAct, -0.04f, qs1, terminal: false, reached: false);
+        qReached.Observe(qs1, qAct, 5f, qs2, terminal: true, reached: true);
+        Assert((bool)qReached.GetType().GetField("epReached", flags).GetValue(qReached),
+            "TabularPolicy must set epReached=true when reached=true even with GoalReward=5.");
+        qReached.EndEpisode();
+
+        qNotReached.Observe(qs0, qAct, -0.04f, qs1, terminal: false, reached: false);
+        qNotReached.Observe(qs1, qAct, 5f, qs2, terminal: true, reached: false);
+        Assert(!(bool)qNotReached.GetType().GetField("epReached", flags).GetValue(qNotReached),
+            "TabularPolicy must keep epReached=false when reached=false.");
+        qNotReached.EndEpisode();
+
+        float[][] valsR = (float[][])qReached.GetType().GetField("values", flags).GetValue(qReached);
+        float[][] valsN = (float[][])qNotReached.GetType().GetField("values", flags).GetValue(qNotReached);
+        Assert(valsR[qs0.FineBin][0] > valsN[qs0.FineBin][0] + 0.5f,
+            $"TabularPolicy full-scale backup should propagate stronger Q-value (reached={valsR[qs0.FineBin][0]:F3}, notReached={valsN[qs0.FineBin][0]:F3}).");
+    }
+
+    static void TestBoundaryAdjacentGoalPotentialAndObserve()
+    {
+        // 목표점을 코너 경계 근처 (0.35, 0.35)에 배치 -> goalBin=(0,0)의 셀 중심 (0.25, 0.25)은 Radius=0.32 미만이라 막힘
+        var map = new ContinuousMap(10, 10);
+        Assert(map.TryEndpoint(new Vector2(5f, 5f), true, out _), "Start failed.");
+        Assert(map.TryEndpoint(new Vector2(0.35f, 0.35f), false, out _), "Boundary-adjacent goal failed.");
+        Assert(!map.PointClear(new Vector2(0.25f, 0.25f)), "Expected goalBin cell center (0.25,0.25) to be blocked by boundary.");
+
+        // 1) GeodesicPotential()이 goalBin 중심이 막혀도 끊기지 않고 전체 도달 가능 영역에 유한 거리를 채워야 함
+        float[] geo = map.GeodesicPotential();
+        var startObs = map.Observe(map.Start, false, false);
+        Assert(DataFiles.Finite(geo[startObs.Bin]) && geo[startObs.Bin] > 3f && geo[startObs.Bin] < 12f,
+            $"GeodesicPotential must stay finite for boundary-adjacent goal, got {geo[startObs.Bin]}.");
+
+        // 2) 목표 반경(0.36) 도달로 Step()은 성공하지만 풀 StepLength(0.9)는 경계 밖으로 나가는 위치에서
+        //    Observe()의 행동 막힘 판정(values[4 + 0])이 0f(이동 가능)로 Step()과 일치해야 함
+        Vector2 nearPos = new Vector2(0.95f, 0.35f);
+        float angleToGoal = map.GoalAngle(nearPos);
+        Assert(map.Step(nearPos, angleToGoal, out _, out bool reached) && reached,
+            "Step toward boundary-adjacent goal should succeed and reach goal.");
+        Assert(!map.SegmentClear(nearPos, nearPos + new Vector2(Mathf.Cos(angleToGoal), Mathf.Sin(angleToGoal)) * ContinuousMap.StepLength),
+            "Full StepLength segment should overshoot boundary.");
+        var obs = map.Observe(nearPos, legacy: false, withFeatures: true);
+        Assert(Mathf.Abs(obs.Features[4]) < 1e-6f,
+            $"Observe action 0 must report clear (0f) matching Step(), got {obs.Features[4]}.");
+    }
+
+    static void TestCharacterScopedMotorReset()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_CharResetTest_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            var techWalk = MotorModel.CreatePreparedSnapshot(MotorTask.Walk, CharacterKind.Technyong);
+            var humanWalk = MotorModel.CreatePreparedSnapshot(MotorTask.Walk, CharacterKind.Human);
+            ModelLibrary.SaveMotorModel("TechWalkOnly", MotorTask.Walk, CharacterKind.Technyong, techWalk, true, out _);
+            ModelLibrary.SaveMotorModel("HumanWalkKeep", MotorTask.Walk, CharacterKind.Human, humanWalk, true, out _);
+
+            Assert(ModelLibrary.CountSavedMotorData(MotorTask.Walk, CharacterKind.Technyong) == 1, "Technyong walk count must be 1.");
+            Assert(ModelLibrary.CountSavedMotorData(MotorTask.Walk, CharacterKind.Human) == 1, "Human walk count must be 1.");
+
+            int removed = ModelLibrary.ClearMotorCategory(MotorTask.Walk, CharacterKind.Technyong);
+            Assert(removed == 1, $"Clearing Technyong walk should remove 1 item, got {removed}.");
+            Assert(ModelLibrary.CountSavedMotorData(MotorTask.Walk, CharacterKind.Technyong) == 0, "Technyong walk count must drop to 0.");
+            Assert(ModelLibrary.CountSavedMotorData(MotorTask.Walk, CharacterKind.Human) == 1, "Human walk count must remain 1.");
+
+            var humanList = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Walk, CharacterKind.Human);
+            Assert(humanList.Count == 1 && humanList[0].name == "HumanWalkKeep",
+                "Human walk entry must remain intact after clearing Technyong walk.");
+            Assert(ModelLibrary.LoadMotorModel(humanList[0], MotorTask.Walk, CharacterKind.Human).Compatible(MotorTask.Walk, CharacterKind.Human),
+                "Remaining Human walk model must load cleanly.");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestWeightsAutoCloseNoNre()
+    {
+        GameObject host = null;
+        try
+        {
+            host = new GameObject("WeightsCloseTestHost");
+            var app = host.AddComponent<SimulationApp>();
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+            typeof(SimulationApp).GetMethod("Start", flags).Invoke(app, null);
+            var view = (SimulationView)typeof(SimulationApp).GetField("view", flags).GetValue(app);
+
+            view.UseLearningMethod(LearningMethod.Dqn);
+            view.ShowRun(3f);
+            view.TrainedValues("weights", new float[QNetwork.ParameterCount]);
+            var weightsRect = (RectTransform)typeof(SimulationView).GetField("weights", flags).GetValue(view);
+            var showWeightsBtn = (UnityEngine.UI.Button)typeof(SimulationView).GetField("showWeights", flags).GetValue(view);
+            var stopBtn = (UnityEngine.UI.Button)typeof(SimulationView).GetField("stop", flags).GetValue(view);
+            var demoBtn = (UnityEngine.UI.Button)typeof(SimulationView).GetField("demo", flags).GetValue(view);
+            var saveNavBtn = (UnityEngine.UI.Button)typeof(SimulationView).GetField("saveNavigation", flags).GetValue(view);
+            var toggleMethod = typeof(SimulationView).GetMethod("ToggleWeights", flags);
+
+            // 1) 가중치 창 펼친 상태에서 일반 탐색(aiMode:false)으로 전환 -> showWeights 비활성 후에도 NRE 없이 닫히고 버튼 상태 정상 갱신
+            toggleMethod.Invoke(view, null);
+            Assert(weightsRect.gameObject.activeSelf, "Weights panel must be active after ToggleWeights.");
+            view.Controls(aiMode: false, busy: false, ready: true);
+            Assert(!weightsRect.gameObject.activeSelf, "Weights panel must close when aiMode is false.");
+            Assert(showWeightsBtn.GetComponentInChildren<UnityEngine.UI.Text>(true).text == "초기·최종 가중치와 편향 보기",
+                "showWeights caption must reset when auto-closed.");
+            Assert(!stopBtn.interactable && demoBtn.interactable && saveNavBtn.interactable,
+                "stop/demo/saveNavigation interactable states must update cleanly after auto-closing weights.");
+
+            // 2) 다시 펼친 상태에서 Q-learning으로 전환 -> showWeights 비활성 후에도 NRE 없이 닫히고 버튼 상태 정상 갱신
+            view.UseLearningMethod(LearningMethod.Dqn);
+            view.Controls(aiMode: true, busy: false, ready: true);
+            toggleMethod.Invoke(view, null);
+            Assert(weightsRect.gameObject.activeSelf, "Weights panel must reopen on DQN.");
+            view.UseLearningMethod(LearningMethod.QLearning);
+            view.Controls(aiMode: true, busy: true, ready: false);
+            Assert(!weightsRect.gameObject.activeSelf, "Weights panel must close when switching to QLearning.");
+            Assert(showWeightsBtn.GetComponentInChildren<UnityEngine.UI.Text>(true).text == "초기·최종 가중치와 편향 보기",
+                "showWeights caption must reset on QLearning auto-close.");
+            Assert(stopBtn.interactable && !demoBtn.interactable && !saveNavBtn.interactable,
+                "stop/demo/saveNavigation states must reflect busy=true, ready=false cleanly.");
+        }
+        finally
+        {
+            if (host != null) UnityEngine.Object.DestroyImmediate(host);
         }
     }
 

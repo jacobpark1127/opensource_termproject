@@ -250,7 +250,7 @@ public sealed class ContinuousMap
             for (int a = 0; a < ActionCount; a++)
             {
                 float angle = legacy ? LegacyAngle(a) : RelativeAngle(bearing, a);
-                values[4 + a] = SegmentClear(position, position + Direction(angle) * StepLength) ? 0f : 1f;
+                values[4 + a] = Step(position, angle, out _, out _) ? 0f : 1f;
             }
         }
         return new PolicyState(z * Width * 2 + x, fz * Width * 4 + fx, bearing, values);
@@ -268,7 +268,34 @@ public sealed class ContinuousMap
         int goalBin = gz * cols + gx;
         dist[goalBin] = 0f;
         var queue = new Queue<int>();
-        queue.Enqueue(goalBin);
+
+        Vector2 goalCenter = new Vector2((gx + .5f) * .5f, (gz + .5f) * .5f);
+        if (PointClear(goalCenter) && SegmentClear(Goal, goalCenter))
+        {
+            queue.Enqueue(goalBin);
+        }
+        else
+        {
+            // 목표점이 경계/장애물 근처라 goalBin 셀 중심이 막혀 있어도 Goal에서 직선 도달 가능한 유효 셀을 시드한다.
+            for (int oz = -2; oz <= 2; oz++)
+            {
+                for (int ox = -2; ox <= 2; ox++)
+                {
+                    int nx = gx + ox, nz = gz + oz;
+                    if (nx < 0 || nx >= cols || nz < 0 || nz >= rows) continue;
+                    int nb = nz * cols + nx;
+                    if (nb == goalBin) continue;
+                    Vector2 nPos = new Vector2((nx + .5f) * .5f, (nz + .5f) * .5f);
+                    if (!PointClear(nPos) || !SegmentClear(Goal, nPos)) continue;
+                    float seedDist = Vector2.Distance(Goal, nPos);
+                    if (seedDist < dist[nb])
+                    {
+                        dist[nb] = seedDist;
+                        queue.Enqueue(nb);
+                    }
+                }
+            }
+        }
 
         int[] dx = { 1, -1, 0, 0, 1, 1, -1, -1 };
         int[] dz = { 0, 0, 1, -1, 1, -1, 1, -1 };

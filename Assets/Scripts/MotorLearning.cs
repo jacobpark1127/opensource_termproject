@@ -416,8 +416,11 @@ public sealed class MotorOptimizer
     float positiveReturn;
     float bestPairReward = float.NegativeInfinity;
     bool bestPairSucceeded;
+    bool hasTrackedBest;
     bool positive = true;
     public int Pairs { get; private set; }
+    public bool IsPositiveNext => positive;
+    public bool HasBestCenter => hasTrackedBest && bestCenter != null;
     public float[] InitialCenter => (float[])initialCenter.Clone();
     public float[] BestCenter => bestCenter != null ? (float[])bestCenter.Clone() : (float[])center.Clone();
     public float BestPairReward => bestPairReward;
@@ -431,13 +434,21 @@ public sealed class MotorOptimizer
         noise = new float[center.Length];
     }
 
+    public void ResetPendingPair()
+    {
+        positive = true;
+        positiveReturn = 0f;
+    }
+
     public void TrackBest(float pairReward, bool pairSucceededWithoutFall)
     {
         if (!DataFiles.Finite(pairReward)) return;
-        bool take = (pairSucceededWithoutFall && !bestPairSucceeded) ||
+        bool take = !hasTrackedBest ||
+                    (pairSucceededWithoutFall && !bestPairSucceeded) ||
                     (pairSucceededWithoutFall == bestPairSucceeded && pairReward > bestPairReward);
         if (take)
         {
+            hasTrackedBest = true;
             bestPairReward = pairReward;
             bestPairSucceeded = pairSucceededWithoutFall;
             bestCenter = (float[])center.Clone();
@@ -446,7 +457,7 @@ public sealed class MotorOptimizer
 
     public void RestoreBestCenter()
     {
-        if (bestCenter != null)
+        if (hasTrackedBest && bestCenter != null)
             Array.Copy(bestCenter, center, center.Length);
     }
 

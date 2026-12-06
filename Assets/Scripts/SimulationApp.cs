@@ -50,6 +50,8 @@ public sealed partial class SimulationApp : MonoBehaviour
     SimulationView view;
     SimulationWorld world;
     LearningPolicy policy;
+    LearningMethod policyMethod;
+    LearningMethod ActivePolicyMethod => policy != null ? policy.Method : policyMethod;
     LearningSettings learningSettings;
     Coroutine running;
     Route before, lastRoute;
@@ -67,6 +69,7 @@ public sealed partial class SimulationApp : MonoBehaviour
     string navEarlyStopReason = "";
     int navBatchEpisodes;
     bool navDemoOnly;
+    bool wasNavModalOpen;
 
     const int DefaultWindowWidth = 1440;
     const int DefaultWindowHeight = 900;
@@ -111,12 +114,28 @@ public sealed partial class SimulationApp : MonoBehaviour
     {
         HandleDisplayShortcutsAndResize();
         var mouse = Mouse.current;
-        if (mouse == null || world == null || motor.Active || view.ModalOpen || !world.gameObject.activeSelf) return;
+        if (mouse == null || world == null || motor.Active || !world.gameObject.activeSelf) return;
+        if (view.ModalOpen)
+        {
+            world.CameraControl.CancelInput();
+            wasNavModalOpen = true;
+            return;
+        }
+        if (wasNavModalOpen)
+        {
+            // 모달이 닫힌 직후 프레임의 잔여 포인터 해제 클릭이 맵 편집으로 전달되지 않도록 차단한다.
+            world.CameraControl.CancelInput();
+            wasNavModalOpen = false;
+            return;
+        }
         var screen = mouse.position.ReadValue();
         bool overToolbar = view.IsOverCameraControls(screen);
+        bool overUi = UnityEngine.EventSystems.EventSystem.current != null &&
+                      UnityEngine.EventSystems.EventSystem.current.IsPointerOverGameObject();
+        bool pointerOverUi = overToolbar || overUi;
         bool clickMode = editing && view.EditingMap && !view.PanelCollapsed;
-        world.CameraControl.Update(mouse, !overToolbar && cameraEnabled, !clickMode);
-        if (!clickMode || overToolbar || !world.CameraControl.ConsumeClick(out var clickPos) ||
+        world.CameraControl.Update(mouse, cameraEnabled, !clickMode, pointerOverUi);
+        if (!clickMode || pointerOverUi || !world.CameraControl.ConsumeClick(out var clickPos) ||
             !world.CameraControl.TryRay(clickPos, out var ray) || !world.TryFloor(ray, out var point)) return;
 
         bool changed = mapEditor.Click(point, world.PickObstacle(ray), out string message);
@@ -445,6 +464,7 @@ public sealed partial class SimulationApp : MonoBehaviour
         navAccumulatedTrainingSeconds = 0;
 
         policy = LearningPolicy.Create(view.Learning, next, Map);
+        policyMethod = policy.Method;
         before = Evaluate();
         world.DrawPaths(before.Points, null);
         view.InitialValues(ParameterText("초기 가중치와 편향", policy.Network?.Parameters), policy.Network?.Parameters);
@@ -807,7 +827,7 @@ public sealed partial class SimulationApp : MonoBehaviour
                     if (view.Learning == LearningMethod.QLearning) shaped -= .15f;
                 }
                 bool done = reached || attempt == learningSettings.MaxSteps;
-                policy.Observe(observations, action, shaped, nextState, done);
+                policy.Observe(observations, action, shaped, nextState, done, reached);
                 observations = nextState;
                 position = next;
                 if (moved) trace?.Add(position);

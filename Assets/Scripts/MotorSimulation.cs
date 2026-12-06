@@ -89,10 +89,14 @@ public sealed class MotorSimulation : MonoBehaviour
     NavigationModel lastCourseNavModel;
 
     public bool Active => visible;
+    public bool IsRunning => run != RunKind.Idle;
     public MotorTask CurrentTask => task;
     public bool IsCourseMode => isCourseMode;
     public ContinuousMap CurrentCourseMap => courseEditor.Map;
-    public bool HasUnsavedTrainedModel => lastTrainedModel != null && !lastTrainedSaved;
+    public bool HasUnsavedTrainedModelFor(MotorTask kind) =>
+        lastTrainedModel != null && !lastTrainedSaved && lastTrainedTask == kind && lastTrainedChar == CurrentChar;
+    public bool HasUnsavedTrainedModel => HasUnsavedTrainedModelFor(task);
+    bool wasModalOpen;
     public bool CanSaveCourseLeaderboard => lastCourseEntry != null && !lastCourseSavedToLeaderboard;
     public int BgEpisodes => episodes;
     public int PreviewShownCount => previewShown;
@@ -193,6 +197,7 @@ public sealed class MotorSimulation : MonoBehaviour
             start = task == MotorTask.Walk ? WalkStart : JumpStartFor(kind);
             target = task == MotorTask.Walk ? new Vector2(5, 8) : JumpGoalPoint;
             view.ApplyMotorSettings(MotorSettings.Recommended(task, kind));
+            view.SyncMotorSettingsContext(task, kind);
             PreparePracticeStage();
             stage.Reset(start, Direction(start, target));
         }
@@ -327,6 +332,7 @@ public sealed class MotorSimulation : MonoBehaviour
     public void ApplyLeaderboardCourseMap(ContinuousMap map, string status)
     {
         if (map == null) return;
+        if (run != RunKind.Idle) StopSilently();
         courseMapEditedByUser = true;
         ReplaceCourseMap(map, status);
     }
@@ -547,6 +553,7 @@ public sealed class MotorSimulation : MonoBehaviour
         motorEarlyStopper?.ResetForContinuation(disableEarlyStop: true);
         motorEarlyStopped = false;
         motorEarlyStopReason = "";
+        optimizer.ResetPendingPair();
         pairHasFirst = pairFirstSuccess = pairFirstFell = false;
         pairFirstReward = 0f;
         lastTrainedEarlyStopped = false;
@@ -969,6 +976,7 @@ public sealed class MotorSimulation : MonoBehaviour
 
     public void LoadSettings()
     {
+        if (run != RunKind.Idle) return;
         view.OpenMotorModelPicker(task, forCourse: false);
     }
 
@@ -1006,6 +1014,17 @@ public sealed class MotorSimulation : MonoBehaviour
             FinishTrial("중지", false, manualStop: true);
     }
 
+    public void StopSilently()
+    {
+        if (run == RunKind.Idle) return;
+        view?.HideTrainingResultModal();
+        view?.HideCourseResultModal();
+        if (run == RunKind.Training || run == RunKind.TrainingFinalDemo)
+            FinishTraining("실행을 중지했습니다.", showResultModal: false, demoSuccess: false, demoOutcome: "중지");
+        else
+            FinishTrial("중지", false, manualStop: true);
+    }
+
     void FinishTraining(string message, bool showResultModal, bool demoSuccess = false, string demoOutcome = "")
     {
         DisposeBgStage();
@@ -1037,6 +1056,7 @@ public sealed class MotorSimulation : MonoBehaviour
             lastTrainedSaved = false;
             lastTrainedEarlyStopped = motorEarlyStopped;
             lastTrainedEarlyStopReason = motorEarlyStopReason;
+            selectedModelNames[(int)ch, (int)task] = null;
         }
         pendingFinalModel = null;
         replayingTrainedResult = false;
@@ -1048,6 +1068,7 @@ public sealed class MotorSimulation : MonoBehaviour
         }
 
         models[(int)ch, (int)task] = saved;
+        view?.RefreshSelectedModelLabels();
         view.MotorStatus($"{message} 현재 세션에서 사용자 학습 버전을 사용할 수 있습니다.", "");
 
         if (!showResultModal) return;
@@ -1098,8 +1119,9 @@ public sealed class MotorSimulation : MonoBehaviour
         }
         try
         {
-            // 저장 시 당시 학습 설정값도 모델에 함께 포함해 통합 저장소에서 완전 복원 가능하게 유지
-            if (view != null && view.TryMotorSettings(lastTrainedTask, out var curSettings))
+            // 학습 완료 시 이미 캡처된 설정이 있으면 그대로 유지하고, 비어 있을 때만 현재 UI 설정으로 보완한다.
+            if ((!lastTrainedModel.hasSettings || lastTrainedModel.savedSettings == null) &&
+                view != null && view.TryMotorSettings(lastTrainedTask, out var curSettings))
             {
                 lastTrainedModel.hasSettings = true;
                 lastTrainedModel.savedSettings = curSettings;
@@ -1143,21 +1165,26 @@ public sealed class MotorSimulation : MonoBehaviour
         }
     }
 
-    public int ResetSavedMotorCategory(MotorTask kind)
+    public int ResetSavedMotorCategory(MotorTask kind, CharacterKind? character = null)
     {
-        int removed = ModelLibrary.ClearMotorCategory(kind);
+        int removed = ModelLibrary.ClearMotorCategory(kind, character);
         for (int c = 0; c < 2; c++)
         {
+            if (character.HasValue && (CharacterKind)c != character.Value) continue;
             models[c, (int)kind] = null;
             selectedModelNames[c, (int)kind] = null;
         }
-        if (lastTrainedModel != null && lastTrainedTask == kind)
+        if (lastTrainedModel != null && lastTrainedTask == kind &&
+            (!character.HasValue || lastTrainedChar == character.Value))
         {
             lastTrainedModel = null;
             lastTrainedSaved = false;
         }
-        if (kind == MotorTask.Walk) lastCourseWalkModel = null;
-        else lastCourseJumpModel = null;
+        if (!character.HasValue || CurrentChar == character.Value)
+        {
+            if (kind == MotorTask.Walk) lastCourseWalkModel = null;
+            else lastCourseJumpModel = null;
+        }
         view?.RefreshSelectedModelLabels();
         return removed;
     }
@@ -1174,6 +1201,12 @@ public sealed class MotorSimulation : MonoBehaviour
 
     public bool SelectSavedMotorModel(MotorTask kind, SavedModelEntry entry, out string message, bool restoreSettings = true)
     {
+        if (run != RunKind.Idle)
+        {
+            message = "실행 중에는 모델을 불러올 수 없습니다. 먼저 중지하세요.";
+            view?.MotorStatus(message, "");
+            return false;
+        }
         try
         {
             var ch = CurrentChar;
@@ -1334,22 +1367,37 @@ public sealed class MotorSimulation : MonoBehaviour
         var mouse = Mouse.current;
         if (mouse != null)
         {
-            var cursor = mouse.position.ReadValue();
-            bool overControls = view.IsOverCameraControls(cursor) || view.ModalOpen;
-            bool pickingWalk = !externalNavigation && run == RunKind.Idle && !isCourseMode &&
-                               task == MotorTask.Walk && view.PickingWalkingGoal;
-            bool editingCourse = !externalNavigation && run == RunKind.Idle && isCourseMode &&
-                                 view.EditingCourseMap && !view.PanelCollapsed;
-            bool clickMode = pickingWalk || editingCourse;
-
-            stage.Camera.Update(mouse, !overControls, !clickMode);
-            if (!overControls && clickMode && stage.Camera.ConsumeClick(out var clickPos))
+            if (view.ModalOpen)
             {
-                if (pickingWalk) PickWalkTarget(clickPos);
-                else if (editingCourse && stage.Camera.TryRay(clickPos, out var ray) && stage.TryFloor(ray, out var point))
+                stage.Camera.CancelInput();
+                wasModalOpen = true;
+            }
+            else if (wasModalOpen)
+            {
+                stage.Camera.CancelInput();
+                wasModalOpen = false;
+            }
+            else
+            {
+                var cursor = mouse.position.ReadValue();
+                bool overUi = UnityEngine.EventSystems.EventSystem.current != null &&
+                              UnityEngine.EventSystems.EventSystem.current.IsPointerOverGameObject();
+                bool pointerOverUi = view.IsOverCameraControls(cursor) || overUi;
+                bool pickingWalk = !externalNavigation && run == RunKind.Idle && !isCourseMode &&
+                                   task == MotorTask.Walk && view.PickingWalkingGoal;
+                bool editingCourse = !externalNavigation && run == RunKind.Idle && isCourseMode &&
+                                     view.EditingCourseMap && !view.PanelCollapsed;
+                bool clickMode = pickingWalk || editingCourse;
+
+                stage.Camera.Update(mouse, true, !clickMode, pointerOverUi);
+                if (!pointerOverUi && clickMode && stage.Camera.ConsumeClick(out var clickPos))
                 {
-                    bool changed = courseEditor.Click(point, stage.PickObstacle(ray), out string message);
-                    UpdateCourseEditor(changed, message);
+                    if (pickingWalk) PickWalkTarget(clickPos);
+                    else if (editingCourse && stage.Camera.TryRay(clickPos, out var ray) && stage.TryFloor(ray, out var point))
+                    {
+                        bool changed = courseEditor.Click(point, stage.PickObstacle(ray), out string message);
+                        UpdateCourseEditor(changed, message);
+                    }
                 }
             }
         }
@@ -1462,8 +1510,12 @@ public sealed class MotorSimulation : MonoBehaviour
 
     void CompleteTraining()
     {
+        if (optimizer != null && optimizer.HasBestCenter)
+            optimizer.RestoreBestCenter();
         var trained = BuildTrainedModel(CurrentChar);
         models[(int)CurrentChar, (int)task] = trained;
+        selectedModelNames[(int)CurrentChar, (int)task] = null;
+        view?.RefreshSelectedModelLabels();
         StartTrainingFinalDemo(trained);
     }
 
@@ -1524,12 +1576,12 @@ public sealed class MotorSimulation : MonoBehaviour
         }
         if (epSuccess) trainingReward += jumpTask ? settings.landing : 5f;
 
-        optimizer.Observe(trainingReward);
         reward = trainingReward;
         episodes++;
         if (epSuccess) successes++;
         if (!pairHasFirst)
         {
+            optimizer.Observe(trainingReward);
             pairHasFirst = true;
             pairFirstReward = trainingReward;
             pairFirstSuccess = epSuccess;
@@ -1540,7 +1592,9 @@ public sealed class MotorSimulation : MonoBehaviour
             pairHasFirst = false;
             float pairScore = 0.5f * (pairFirstReward + trainingReward);
             bool pairSuccessNoFall = pairFirstSuccess && epSuccess && !pairFirstFell && !arena.Fell;
+            // 방금 (+noise/-noise) 쌍으로 평가된 업데이트 직전 center를 bestCenter로 기록한 뒤 가중치를 갱신한다.
             optimizer.TrackBest(pairScore, pairSuccessNoFall);
+            optimizer.Observe(trainingReward);
             if (motorEarlyStopper != null && motorEarlyStopper.RecordPair(optimizer.Pairs, pairScore, pairSuccessNoFall))
             {
                 optimizer.RestoreBestCenter();

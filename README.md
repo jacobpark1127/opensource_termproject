@@ -7,8 +7,8 @@
 Windows 64비트에서 Unity Hub나 Unity 에디터 설치 없이 바로 실행할 수 있습니다. **GitHub Releases**와 **본 저장소 루트 파일** 두 경로 모두 동일한 최신 실행 파일(`Technyong-Windows-x64.exe`)을 제공합니다.
 
 - **방법 A — GitHub Releases에서 다운로드 (권장)**
-  1. GitHub 저장소의 **[최신 릴리즈(Releases) 페이지](https://github.com/jacobpark1127/opensource_termporject/releases/latest)**로 이동합니다.
-  2. 하단 **Assets** 목록에서 **[`Technyong-Windows-x64.exe`](https://github.com/jacobpark1127/opensource_termporject/releases/download/v1.0.0/Technyong-Windows-x64.exe)**를 클릭해 다운로드합니다.
+  1. GitHub 저장소의 **[최신 릴리즈(Releases) 페이지](https://github.com/jacobpark1127/opensource/releases/latest)**로 이동합니다.
+  2. 하단 **Assets** 목록에서 **[`Technyong-Windows-x64.exe`](https://github.com/jacobpark1127/opensource/releases/download/v1.0.0/Technyong-Windows-x64.exe)**를 클릭해 다운로드합니다.
 - **방법 B — 본 저장소에서 직접 다운로드**
   1. 저장소 루트의 **[`Technyong-Windows-x64.exe`](Technyong-Windows-x64.exe)** 파일을 연 뒤 **View raw**(또는 우측 다운로드 아이콘)를 눌러 내려받습니다.
   2. 저장소를 `git clone`으로 받아 실행할 경우 Git LFS 파일(`*.exe`)이므로 `git lfs pull`을 실행해 실제 실행 파일을 받아야 합니다. (GitHub의 `Code → Download ZIP`에는 LFS 포인터만 포함될 수 있으므로 웹에서 개별 파일 다운로드 또는 GitHub Releases 이용을 권장합니다.)
@@ -195,12 +195,12 @@ Windows 64비트에서 Unity Hub나 Unity 에디터 설치 없이 바로 실행�
 | `DataFiles.cs` | 걷기·점프 모델, 길찾기 정책(왕복 루프 방지·교차 맵 전이·맵 불일치 안내), 설정, 맵 JSON 직렬화 및 호환성 검사 |
 | `SimulationApp.cs`, `SimulationApp.Features.cs` | 화면 흐름, 캐릭터 전환, 길찾기 동시 백그라운드 학습(조기 종료·이어 학습·체크포인트 보존), 양방향 맵 연동 및 화면 문맥별 리더보드 모델 복원 |
 | `MapCamera.cs`, `SimulationWorld.cs` | 3D 오빗(우클릭)/이동(좌클릭)/초기화 카메라, 길찾기 보드 |
-| `Assets/Tests/Editor/CoreUnitTests.cs` | 외부 패키지 의존성 없는 핵심 알고리즘·조기 종료·허들 경로·통합 저장소·다중 맵 저장·길찾기 맵 스냅샷·캐릭터별 TOP 5 리더보드(맵 스냅샷·밀려남 백업·독립 내보내기 포함)·6종 개별 초기화 18종 Editor 자동 단위 테스트 |
+| `Assets/Tests/Editor/CoreUnitTests.cs` | 외부 패키지 의존성 없는 핵심 알고리즘·조기 종료·허들 경로·통합 저장소·다중 맵 저장·길찾기 맵 스냅샷·캐릭터별 TOP 5 리더보드(맵 스냅샷·밀려남 백업·독립 내보내기 포함)·6종 개별 초기화·경계 조건 회귀 25종 Editor 자동 단위 테스트 |
 | `tools/WindowsLauncher.cs` | Windows 64비트 빌드 zip을 리소스(`TechnyongGame`)로 내장해 임시 폴더에서 실행·정리하는 단일 EXE 런처 |
 
 ## 테스트 결과 및 프로젝트 보고서
 
-프로젝트 제작 배경, 기존 시뮬레이션과의 차별점, 그리고 Unity 6000.6.11f1 Windows 64비트 기준 전체 검증 결과(공식 Editor 단위 테스트 **18/18**, 2-프로세스 PlayMode 10개 영역 전수 E2E 및 콜드 스타트 재시작 복원, 리더보드 탭·백업/따로 저장·다중 맵/리더보드/길찾기 맵 스냅샷·6종 개별 초기화 UI 검증, 최종 장애물 달리기 **20/20** 전 조합 + 사용자 학습 AI 완주)는 [report-readme.md](report-readme.md)에 정리되어 있습니다.
+프로젝트 제작 배경, 기존 시뮬레이션과의 차별점, 그리고 Unity 6000.6.11f1 Windows 64비트 기준 전체 검증 결과(공식 Editor 단위 테스트 **25/25**, 2-프로세스 PlayMode 10개 영역 전수 E2E 및 콜드 스타트 재시작 복원, 리더보드 탭·백업/따로 저장·다중 맵/리더보드/길찾기 맵 스냅샷·6종 개별 초기화 UI 검증, 최종 장애물 달리기 **20/20** 전 조합 + 사용자 학습 AI 완주)는 [report-readme.md](report-readme.md)에 정리되어 있습니다.
 
 ### 핵심 로직 단위 테스트 실행
 

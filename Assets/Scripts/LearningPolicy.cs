@@ -99,9 +99,10 @@ public abstract class LearningPolicy
     }
 
     public float Epsilon { get; protected set; }
+    public abstract LearningMethod Method { get; }
     public virtual QNetwork Network => null;
     public abstract Steering Choose(PolicyState state, bool explore);
-    public abstract void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal);
+    public abstract void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal, bool reached = false);
     public virtual void EndEpisode() => Epsilon = Mathf.Max(Settings.MinEpsilon, Epsilon * Settings.EpsilonDecay);
     public void EnsureMinimumEpsilon(float minimum)
     {
@@ -135,6 +136,7 @@ sealed class TabularPolicy : LearningPolicy
     readonly List<StepRecord> episode = new List<StepRecord>();
     bool epReached;
 
+    public override LearningMethod Method => LearningMethod.QLearning;
     public int Bins => values.Length;
 
     public TabularPolicy(LearningSettings settings, System.Random random, int bins) : base(settings, random)
@@ -169,9 +171,9 @@ sealed class TabularPolicy : LearningPolicy
         return new Steering(action, ContinuousMap.RelativeAngle(state.Bearing, action));
     }
 
-    public override void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal)
+    public override void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal, bool reached = false)
     {
-        if (terminal && reward > 10f) epReached = true;
+        if (terminal && reached) epReached = true;
         int visit = ++visits[state.FineBin][action.Choice];
         UpdateCell(state.FineBin, action.Choice, reward, next.FineBin, terminal, 1f, visit);
         episode.Add(new StepRecord
@@ -205,6 +207,7 @@ sealed class TabularPolicy : LearningPolicy
 
 sealed class ReinforcePolicy : LearningPolicy
 {
+    public override LearningMethod Method => LearningMethod.Reinforce;
     const int Actions = QNetwork.Output, ReplayCap = 4000, GoalCap = 1024, Batch = 16;
     const float PolyakTau = .02f, PolicyTau = .08f, SilWeight = .15f;
     struct Sample
@@ -274,7 +277,7 @@ sealed class ReinforcePolicy : LearningPolicy
         return new Steering(choice, ContinuousMap.RelativeAngle(state.Bearing, choice));
     }
 
-    public override void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal)
+    public override void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal, bool reached = false)
     {
         var item = new Sample
         {
@@ -287,7 +290,7 @@ sealed class ReinforcePolicy : LearningPolicy
         if (replayCount < ReplayCap) replayCount++;
 
         int goalSlack = goalCount >= 200 ? 6 : 14;
-        if (terminal && reward > 10f && (bestGoalSteps == int.MaxValue || trajectory.Count <= bestGoalSteps + goalSlack))
+        if (terminal && reached && (bestGoalSteps == int.MaxValue || trajectory.Count <= bestGoalSteps + goalSlack))
         {
             if (trajectory.Count < bestGoalSteps) bestGoalSteps = trajectory.Count;
             for (int i = 0; i < trajectory.Count; i++)

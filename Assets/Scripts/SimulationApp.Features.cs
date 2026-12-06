@@ -11,7 +11,7 @@ public sealed partial class SimulationApp
     int latestTrainedNavVersion;
 
     public bool HasUnsavedNavigationModel =>
-        view != null && view.UsesLearning && ready && !loaded && policy != null && !navModelSaved;
+        view != null && view.UsesLearning && !navDemoOnly && ready && !loaded && policy != null && !navModelSaved;
     public ContinuousMap CurrentNavigationMap => MapData.Capture(Map).Restore();
     public ContinuousMap LatestTrainedNavigationMap =>
         latestTrainedNavMap != null ? MapData.Capture(latestTrainedNavMap).Restore() : null;
@@ -94,6 +94,22 @@ public sealed partial class SimulationApp
                 break;
         }
 
+        view?.RefreshLeaderboardWindow();
+        view?.RefreshSelectedModelLabels();
+        view?.RefreshDataResetModal();
+        return removed;
+    }
+
+    public int ClearSavedMotorForCharacter(MotorTask kind, CharacterKind character, out string statusMessage)
+    {
+        int removed = motor != null
+            ? motor.ResetSavedMotorCategory(kind, character)
+            : ModelLibrary.ClearMotorCategory(kind, character);
+        string charName = character == CharacterKind.Human ? "사람" : "테크뇽";
+        string taskName = kind == MotorTask.Walk ? "걷기" : "점프";
+        statusMessage = removed > 0
+            ? $"{charName} {taskName} 저장 데이터 {removed}개를 초기화했습니다."
+            : $"초기화할 {charName} {taskName} 저장 데이터가 없습니다.";
         view?.RefreshLeaderboardWindow();
         view?.RefreshSelectedModelLabels();
         view?.RefreshDataResetModal();
@@ -277,9 +293,9 @@ public sealed partial class SimulationApp
             var prefs = view.CaptureNavigationSettings();
             prefs.usesLearning = true;
             NavigationModel activeModel = null;
-            if (ready && policy != null && learningSettings != null)
+            if (ready && policy != null && learningSettings != null && policy.Method == view.Learning)
             {
-                activeModel = NavigationModel.Capture(policy, view.Learning, Map, learningSettings.MaxSteps,
+                activeModel = NavigationModel.Capture(policy, policy.Method, Map, learningSettings.MaxSteps,
                     legacyAngles, legacyCardinalOnly);
             }
             else if (latestNavigation != null && latestNavigation.method == view.Learning && latestNavigation.HasTrainedPolicy())
@@ -310,15 +326,19 @@ public sealed partial class SimulationApp
 
     void RememberNavigation()
     {
-        latestNavigation = NavigationModel.Capture(policy, view.Learning, Map, learningSettings.MaxSteps,
+        LearningMethod actualMethod = ActivePolicyMethod;
+        latestNavigation = NavigationModel.Capture(policy, actualMethod, Map, learningSettings.MaxSteps,
             legacyAngles, legacyCardinalOnly);
         latestNavigation.hasSettings = true;
         latestNavigation.savedSettings = view.CaptureNavigationSettings();
         latestNavigation.savedSettings.usesLearning = true;
+        latestNavigation.savedSettings.learning = actualMethod;
         latestNavigation.hasSavedMap = true;
         latestNavigation.savedMap = MapData.Capture(Map);
         latestTrainedNavMap = MapData.Capture(Map).Restore();
         latestTrainedNavVersion++;
+        selectedNavigationModelName = null;
+        view?.RefreshSelectedModelLabels();
     }
 
     public bool TryNavigationModel(out NavigationModel model, out string message)
@@ -353,7 +373,8 @@ public sealed partial class SimulationApp
         }
     }
 
-    public string SuggestNavigationModelName() => ModelLibrary.SuggestNavigationName(view.Learning, Map);
+    public string SuggestNavigationModelName() =>
+        ModelLibrary.SuggestNavigationName(ready && policy != null ? policy.Method : view.Learning, Map);
 
     public bool NavigationModelNameExists(string rawName) =>
         ModelLibrary.ModelNameExists(ModelCategory.Navigation, rawName);
@@ -447,6 +468,7 @@ public sealed partial class SimulationApp
                     var restoredPolicy = bundle.CreatePolicy(Map);
                     ClearPolicy();
                     policy = restoredPolicy;
+                    policyMethod = policy.Method;
                     learningSettings = new LearningSettings { MaxSteps = bundle.maxSteps };
                     legacyAngles = bundle.legacyAngles;
                     legacyCardinalOnly = bundle.cardinalOnly;
@@ -480,6 +502,12 @@ public sealed partial class SimulationApp
 
     public bool SelectSavedNavigationForCourse(SavedModelEntry entry, out string message)
     {
+        if (motor != null && motor.IsRunning)
+        {
+            message = "실행 중에는 길찾기 모델을 변경할 수 없습니다. 먼저 중지하세요.";
+            view?.MotorStatus(message, "");
+            return false;
+        }
         try
         {
             var model = ModelLibrary.LoadNavigationModel(entry);
@@ -530,6 +558,9 @@ public sealed partial class SimulationApp
     public string LoadModelsFromLeaderboard(LeaderboardEntry entry)
     {
         if (entry == null) return "불러올 기록이 없습니다.";
+        // 진행 중인 길찾기·물리 시뮬레이션을 결과 모달 없이 안전하게 중지해 Idle 상태로 정리한 뒤 적용한다.
+        Stop();
+        if (motor != null) motor.StopSilently();
         var snap = ModelLibrary.LoadLeaderboardSnapshot(entry.id);
 
         // 1) 걷기 학습 화면 열려 있음
@@ -679,9 +710,12 @@ public sealed partial class SimulationApp
         else
         {
             // 구버전 스냅샷(맵 미포함) 하위 호환: 추천 코스 1/2 자동 일치
-            if (entry.courseName.Contains("추천 코스 1")) motor.LoadRecommendedCourse(0);
-            else if (entry.courseName.Contains("추천 코스 2")) motor.LoadRecommendedCourse(1);
-            doneMsg = $"'{entry.recordName}' 조합({entry.courseName})을 불러왔습니다. '최종 달리기 실행'으로 확인하세요.";
+            string courseName = entry.courseName ?? "";
+            if (courseName.Contains("추천 코스 1")) motor.LoadRecommendedCourse(0);
+            else if (courseName.Contains("추천 코스 2")) motor.LoadRecommendedCourse(1);
+            doneMsg = string.IsNullOrEmpty(courseName)
+                ? $"'{entry.recordName}' 조합을 불러왔습니다. '최종 달리기 실행'으로 확인하세요."
+                : $"'{entry.recordName}' 조합({courseName})을 불러왔습니다. '최종 달리기 실행'으로 확인하세요.";
             view.MotorStatus(doneMsg, "");
         }
 

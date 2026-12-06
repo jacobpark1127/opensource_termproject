@@ -23,6 +23,7 @@ public sealed class DqnTrainer : LearningPolicy
     readonly int actionCount;
     readonly bool legacy;
     int count, cursor, goalCount, goalCursor, totalSteps, observeSteps, bestGoalSteps = int.MaxValue;
+    public override LearningMethod Method => LearningMethod.Dqn;
     public override QNetwork Network { get; }
 
     public DqnTrainer(LearningSettings settings, System.Random random, bool legacy = false, int actionCount = QNetwork.Output)
@@ -44,7 +45,7 @@ public sealed class DqnTrainer : LearningPolicy
         return new Steering(action, angle);
     }
 
-    public override void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal)
+    public override void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal, bool reached = false)
     {
         var item = new Transition
         {
@@ -57,7 +58,7 @@ public sealed class DqnTrainer : LearningPolicy
 
         if (terminal)
         {
-            if (reward > 10f && (bestGoalSteps == int.MaxValue || episodeBuffer.Count <= bestGoalSteps + 12))
+            if (reached && (bestGoalSteps == int.MaxValue || episodeBuffer.Count <= bestGoalSteps + 12))
             {
                 if (episodeBuffer.Count < bestGoalSteps) bestGoalSteps = episodeBuffer.Count;
                 for (int i = 0; i < episodeBuffer.Count; i++)

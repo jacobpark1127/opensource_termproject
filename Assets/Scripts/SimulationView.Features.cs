@@ -193,7 +193,8 @@ public sealed partial class SimulationView
     Button[] motorReturnButtons, motorInitialization, motorPlaybackOptions, motorEarlyStopOptions;
     Button motorStart, motorDemo, motorCourseStart, motorPause, motorStop, pickGoal;
     Button[] motorSources, walkSources, jumpSources, navSources, courseMethods, courseRecAiMethods,
-        courseTabs, courseTools, courseKinds;
+        courseTabs, courseTools, courseKinds, courseQuickPresetBtns;
+    Button motorSaveSettingsBtn, motorLoadSettingsBtn, motorRecommendBtn, courseNavPickBtn;
     Text menuCharacterBadge, motorTitle, motorStatus, motorSpeedText,
         modalMessage, modalAcceptText, modalCancelText,
         modalThreePrimaryText, modalThreeSecondaryText, modalThreeCancelText;
@@ -202,7 +203,7 @@ public sealed partial class SimulationView
     Action modalAccept, modalSecondary;
     MotorTask? previousMotorTask;
     CharacterKind? previousMotorChar;
-    bool manualMotor, isMotorCourse, motorBusy;
+    bool manualMotor, isMotorCourse, motorBusy, trainingResultIsDemoOnly, navResultIsDemoOnly;
 
     public bool ModalOpen => (modal != null && modal.gameObject.activeSelf) ||
                              (nameInputModal != null && nameInputModal.gameObject.activeSelf) ||
@@ -318,6 +319,8 @@ public sealed partial class SimulationView
             "에피소드 보상 차이에 따라 신경망 파라미터를 수정하는 폭입니다. 크면 빠르게 변하지만 불안정해질 수 있습니다.");
         Field(Group(rates, "Speed"), "motorSpeed", "화면 재생 배속 (0.25~8)", "4",
             "빠른 학습에서는 기록된 장면의 재생 속도만 조절합니다. 전체 보기에서는 실제 학습 진행 속도를 조절합니다.");
+        inputs["motorSpeed"].onValueChanged.AddListener(SyncMotorSliderFromInput);
+        inputs["motorSpeed"].onEndEdit.AddListener(SyncMotorSliderFromInput);
         var positive = Row(trainBlock, 8);
         Field(Group(positive, "Progress"), "motorProgress", "거리 보상", "7.2",
             "목표 방향으로 전진한 거리당 주어지는 보상입니다. 높을수록 앞쪽으로 빠르게 이동하려는 보행을 유도합니다.");
@@ -354,9 +357,9 @@ public sealed partial class SimulationView
         motorParameters = Input(motorManual, "", "소수점은 . 을 사용하세요.", 84, true);
         RegenerateMotorRandomParameters(notifyStatus: false);
         var storage = Row(initBlock, 6);
-        MakeButton(storage, "설정 저장", motor.SaveSettings);
-        MakeButton(storage, "설정 불러오기", motor.LoadSettings);
-        MakeButton(initBlock, "추천값 불러오기", () =>
+        motorSaveSettingsBtn = MakeButton(storage, "설정 저장", motor.SaveSettings);
+        motorLoadSettingsBtn = MakeButton(storage, "설정 불러오기", motor.LoadSettings);
+        motorRecommendBtn = MakeButton(initBlock, "추천값 불러오기", () =>
         {
             MotorTask kind = previousMotorTask ?? MotorTask.Walk;
             Confirm("현재 캐릭터에 맞는 추천 설정값을 적용하시겠습니까?\n현재 입력한 설정값은 추천값으로 변경되며, 추천 신경망 초기값이 '직접 입력' 칸에 자동 채워집니다.",
@@ -428,7 +431,7 @@ public sealed partial class SimulationView
 
         courseLearnedAiGroup = Group(cNavBlock, "LearnedAiCourseNav");
         courseNavModelLabel = Label(courseLearnedAiGroup, "선택된 길찾기 모델: 없음", 12, 0, muted);
-        MakeButton(courseLearnedAiGroup, "저장된 길찾기 모델 선택", () => OpenNavigationModelPicker(forCourse: true), false, 30);
+        courseNavPickBtn = MakeButton(courseLearnedAiGroup, "저장된 길찾기 모델 선택", () => OpenNavigationModelPicker(forCourse: true), false, 30);
 
         Paint(walkSources, 0);
         Paint(jumpSources, 0);
@@ -445,8 +448,11 @@ public sealed partial class SimulationView
 
         var cQuickPresetBlock = SectionBlock(motorCourse, "추천 코스 프리셋");
         var quickRow = Row(cQuickPresetBlock, 6);
-        MakeButton(quickRow, "추천 코스 1 (기본)", () => motor.LoadRecommendedCourse(0));
-        MakeButton(quickRow, "추천 코스 2 (갈림길)", () => motor.LoadRecommendedCourse(1));
+        courseQuickPresetBtns = new[]
+        {
+            MakeButton(quickRow, "추천 코스 1 (기본)", () => motor.LoadRecommendedCourse(0)),
+            MakeButton(quickRow, "추천 코스 2 (갈림길)", () => motor.LoadRecommendedCourse(1))
+        };
         Label(cQuickPresetBlock, "상단 '코스 맵 편집' 탭에서 장애물과 낮은 허들을 자유롭게 수정할 수 있습니다.", 12, 0, muted);
         motorCourse.gameObject.SetActive(false);
 
@@ -807,7 +813,7 @@ public sealed partial class SimulationView
                 if (completedTask == MotorTask.Walk) app.OpenNavigation();
                 else app.OpenMotor(MotorTask.Walk, true);
             };
-            if (motor.HasUnsavedTrainedModel)
+            if (!trainingResultIsDemoOnly && motor.HasUnsavedTrainedModelFor(completedTask))
             {
                 ConfirmThree(
                     "학습한 모델을 저장하고 넘어갈까요?",
@@ -830,6 +836,7 @@ public sealed partial class SimulationView
     {
         tooltip?.Hide();
         trainingResultTask = summary.Task;
+        trainingResultIsDemoOnly = summary.IsDemoOnly;
         Color tone = summary.DemoSuccess ? UiKit.Success : (summary.IsDemoOnly ? UiKit.Danger : UiKit.Warning);
         trainResTopBar.color = tone;
         trainResBorder.color = new Color(tone.r, tone.g, tone.b, .65f);
@@ -1046,7 +1053,7 @@ public sealed partial class SimulationView
                 HideNavigationResultModal();
                 app.OpenMotor(MotorTask.Jump, false);
             };
-            if (app.HasUnsavedNavigationModel)
+            if (!navResultIsDemoOnly && app.HasUnsavedNavigationModel)
             {
                 ConfirmThree(
                     "학습한 모델을 저장하고 넘어갈까요?",
@@ -1068,6 +1075,7 @@ public sealed partial class SimulationView
     public void ShowNavigationResultModal(NavigationResultSummary summary)
     {
         tooltip?.Hide();
+        navResultIsDemoOnly = summary.IsDemoOnly;
         Color tone = summary.Reached ? UiKit.Success : UiKit.Danger;
         navResTopBar.color = tone;
         navResBorder.color = new Color(tone.r, tone.g, tone.b, .65f);
@@ -1388,7 +1396,35 @@ public sealed partial class SimulationView
         foreach (var option in motorPlaybackOptions) option.interactable = !busy;
         if (motorEarlyStopOptions != null)
             foreach (var option in motorEarlyStopOptions) option.interactable = !busy;
+        if (motorSaveSettingsBtn != null) motorSaveSettingsBtn.interactable = !busy;
+        if (motorLoadSettingsBtn != null) motorLoadSettingsBtn.interactable = !busy;
+        if (motorRecommendBtn != null) motorRecommendBtn.interactable = !busy;
+        if (motorPickModelBtn != null) motorPickModelBtn.interactable = !busy;
+        if (courseWalkPickBtn != null) courseWalkPickBtn.interactable = !busy;
+        if (courseJumpPickBtn != null) courseJumpPickBtn.interactable = !busy;
+        if (courseNavPickBtn != null) courseNavPickBtn.interactable = !busy;
+        if (pickGoal != null) pickGoal.interactable = !busy;
+        if (courseQuickPresetBtns != null)
+            foreach (var b in courseQuickPresetBtns) if (b != null) b.interactable = !busy;
+        if (motorSources != null)
+            foreach (var b in motorSources) if (b != null) b.interactable = !busy;
+        if (walkSources != null)
+            foreach (var b in walkSources) if (b != null) b.interactable = !busy;
+        if (jumpSources != null)
+            foreach (var b in jumpSources) if (b != null) b.interactable = !busy;
+        if (navSources != null)
+            foreach (var b in navSources) if (b != null) b.interactable = !busy;
+        if (courseMethods != null)
+            foreach (var b in courseMethods) if (b != null) b.interactable = !busy;
+        if (courseRecAiMethods != null)
+            foreach (var b in courseRecAiMethods) if (b != null) b.interactable = !busy;
         Caption(motorPause, paused ? "재개" : "일시정지");
+    }
+
+    public void SyncMotorSettingsContext(MotorTask kind, CharacterKind character)
+    {
+        previousMotorTask = kind;
+        previousMotorChar = character;
     }
 
     public void MotorStatus(string status, string metrics = "")
@@ -1396,8 +1432,45 @@ public sealed partial class SimulationView
         motorStatus.text = string.IsNullOrEmpty(status) ? "" : status.Replace('\n', ' ');
     }
 
-    void UpdateMotorSpeed() => motorSpeedText.text = $"화면 재생 속도  {MotorSpeed:F2}배 (물리 간격 0.01초)";
-    public void SetMotorSpeed(float value) => motorSpeed.value = value;
+    bool syncingMotorSpeed;
+
+    static string FormatMotorSpeedInput(float value) =>
+        Mathf.Clamp(value, .25f, 8f).ToString("0.##", CultureInfo.InvariantCulture);
+
+    void UpdateMotorSpeed()
+    {
+        float clamped = Mathf.Clamp(MotorSpeed, .25f, 8f);
+        motorSpeedText.text = $"화면 재생 속도  {clamped:F2}배 (물리 간격 0.01초)";
+        if (syncingMotorSpeed) return;
+        if (inputs != null && inputs.TryGetValue("motorSpeed", out var field) && field != null)
+        {
+            syncingMotorSpeed = true;
+            try { field.SetTextWithoutNotify(FormatMotorSpeedInput(clamped)); }
+            finally { syncingMotorSpeed = false; }
+        }
+    }
+
+    void SyncMotorSliderFromInput(string raw)
+    {
+        if (syncingMotorSpeed || motorSpeed == null) return;
+        if (!float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed)) return;
+        if (parsed < .25f || parsed > 8f) return;
+        SetMotorSpeed(parsed, syncInput: false);
+    }
+
+    public void SetMotorSpeed(float value, bool syncInput = false)
+    {
+        float clamped = Mathf.Clamp(value, .25f, 8f);
+        syncingMotorSpeed = true;
+        try
+        {
+            motorSpeed.SetValueWithoutNotify(clamped);
+            motorSpeedText.text = $"화면 재생 속도  {clamped:F2}배 (물리 간격 0.01초)";
+            if (syncInput && inputs != null && inputs.TryGetValue("motorSpeed", out var field) && field != null)
+                field.SetTextWithoutNotify(FormatMotorSpeedInput(clamped));
+        }
+        finally { syncingMotorSpeed = false; }
+    }
 
     public void SetMotorPlayback(bool showAll)
     {

@@ -68,22 +68,28 @@ public sealed class MapCamera
         Reposition();
     }
 
-    public void Update(Mouse mouse, bool interactive, bool immediatePan = true)
+    public void CancelInput()
+    {
+        rotating = leftDown = panning = hasClick = false;
+    }
+
+    public void Update(Mouse mouse, bool interactive, bool immediatePan = true, bool pointerOverUi = false)
     {
         hasClick = false;
-        if (mouse == null)
+        if (mouse == null || !interactive)
         {
-            rotating = leftDown = panning = false;
+            CancelInput();
             Reposition();
             return;
         }
 
         Vector2 cursor = mouse.position.ReadValue();
         bool overMap = camera.pixelRect.Contains(cursor);
+        bool canStartOnMap = overMap && !pointerOverUi;
 
-        // 우클릭 드래그: 오빗 회전
-        if (!mouse.rightButton.isPressed || !interactive) rotating = false;
-        else if (overMap && mouse.rightButton.wasPressedThisFrame) rotating = true;
+        // 우클릭 드래그: 오빗 회전 (이미 3D 맵에서 시작한 회전은 UI 위로 스쳐도 버튼을 뗄 때까지 유지)
+        if (!mouse.rightButton.isPressed) rotating = false;
+        else if (canStartOnMap && mouse.rightButton.wasPressedThisFrame) rotating = true;
 
         if (rotating)
         {
@@ -92,7 +98,7 @@ public sealed class MapCamera
         }
 
         // 좌클릭 드래그: 바닥 평면 평행 이동 / 짧은 좌클릭: 맵 편집·목적지 선택용 클릭 이벤트
-        if (interactive && overMap && mouse.leftButton.wasPressedThisFrame)
+        if (canStartOnMap && mouse.leftButton.wasPressedThisFrame)
         {
             leftDown = true;
             panning = immediatePan;
@@ -100,17 +106,13 @@ public sealed class MapCamera
         }
         else if (leftDown && mouse.leftButton.isPressed)
         {
-            if (!interactive) leftDown = panning = false;
-            else
-            {
-                if (!panning && Vector2.Distance(cursor, leftDownPos) >= DragThresholdPixels)
-                    panning = true;
-                if (panning) Pan(mouse.delta.ReadValue());
-            }
+            if (!panning && Vector2.Distance(cursor, leftDownPos) >= DragThresholdPixels)
+                panning = true;
+            if (panning) Pan(mouse.delta.ReadValue());
         }
         else if (leftDown)
         {
-            if (!panning && interactive && overMap)
+            if (!panning && canStartOnMap)
             {
                 hasClick = true;
                 clickScreenPos = cursor;
@@ -118,8 +120,8 @@ public sealed class MapCamera
             leftDown = panning = false;
         }
 
-        // 휠: 확대·축소 (캐릭터 얼굴·관절 클로즈업까지 넓게 확대 지원)
-        if (interactive && overMap)
+        // 휠: 확대·축소 (캐릭터 얼굴·관절 클로즈업까지 넓게 확대 지원, UI 위에서는 차단)
+        if (canStartOnMap)
         {
             float scroll = mouse.scroll.ReadValue().y;
             // Input System의 기본 휠 값은 한 눈금에 ±1이다.

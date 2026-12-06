@@ -17,6 +17,7 @@ public sealed partial class SimulationView
     Button modelListResetBtn;
     ResetDataCategory modelListResetCategory;
     Action modelListRefresh;
+    Action modelListResetAction;
 
     // 항목별 저장 데이터 초기화 모달 (6개 항목)
     RectTransform dataResetModal;
@@ -468,12 +469,7 @@ public sealed partial class SimulationView
         var footerRow = Row(card, 8);
         modelListResetBtn = MakeButton(footerRow, "목록 전체 초기화", () =>
         {
-            ConfirmResetCategory(modelListResetCategory, msg =>
-            {
-                modelListStatus.text = msg;
-                modelListStatus.color = muted;
-                modelListRefresh?.Invoke();
-            });
+            modelListResetAction?.Invoke();
         }, false, 38, fontSizeOverride: 13);
         UiKit.StyleButton(modelListResetBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
         MakeButton(footerRow, "닫기", () => modelListModal.gameObject.SetActive(false), false, 38);
@@ -484,22 +480,38 @@ public sealed partial class SimulationView
     public void OpenMotorModelPicker(MotorTask kind, bool forCourse = false)
     {
         tooltip?.Hide();
+        var targetChar = app.CurrentCharacter;
         string taskName = kind == MotorTask.Walk ? "걷기" : "점프";
-        string charName = app.CurrentCharacter == CharacterKind.Human ? "사람" : "테크뇽";
+        string charName = targetChar == CharacterKind.Human ? "사람" : "테크뇽";
         modelListResetCategory = kind == MotorTask.Walk ? ResetDataCategory.Walk : ResetDataCategory.Jump;
         modelListTitle.text = forCourse
             ? $"{charName} · 최종 코스용 {taskName} 모델"
             : $"{charName} · {taskName} 통합 저장 목록";
         if (modelListSubtitle != null)
             modelListSubtitle.text = "학습 모델 · 수동 설정 · 리더보드 항목을 선택해 설정과 모델을 함께 불러옵니다.";
-        if (modelListResetBtn != null) Caption(modelListResetBtn, "목록 전체 초기화");
+        if (modelListResetBtn != null) Caption(modelListResetBtn, $"{charName} 목록 전체 초기화");
         modelListStatus.text = "";
+
+        modelListResetAction = () =>
+        {
+            Confirm(
+                $"{charName}의 {taskName} 저장 데이터(학습 모델·설정)를 모두 삭제할까요?\n다른 캐릭터와 리더보드 기록은 유지되며, 삭제된 데이터는 복구할 수 없습니다.",
+                "초기화",
+                "취소",
+                () =>
+                {
+                    app.ClearSavedMotorForCharacter(kind, targetChar, out string msg);
+                    modelListStatus.text = msg;
+                    modelListStatus.color = muted;
+                    modelListRefresh?.Invoke();
+                });
+        };
 
         modelListRefresh = () =>
         {
-            var entries = ModelLibrary.ListUnifiedMotorEntries(kind, app.CurrentCharacter, requireTrainedModel: forCourse);
+            var entries = ModelLibrary.ListUnifiedMotorEntries(kind, targetChar, requireTrainedModel: forCourse);
             if (modelListResetBtn != null)
-                modelListResetBtn.interactable = ModelLibrary.CountSavedData(modelListResetCategory) > 0;
+                modelListResetBtn.interactable = ModelLibrary.CountSavedMotorData(kind, targetChar) > 0;
             PopulateModelList(entries,
                 onSelect: entry =>
                 {
@@ -564,6 +576,15 @@ public sealed partial class SimulationView
             modelListSubtitle.text = "학습 모델 · 수동 설정 · 리더보드 항목을 선택해 설정과 모델을 함께 불러옵니다.";
         if (modelListResetBtn != null) Caption(modelListResetBtn, "목록 전체 초기화");
         modelListStatus.text = "";
+        modelListResetAction = () =>
+        {
+            ConfirmResetCategory(modelListResetCategory, msg =>
+            {
+                modelListStatus.text = msg;
+                modelListStatus.color = muted;
+                modelListRefresh?.Invoke();
+            });
+        };
 
         modelListRefresh = () =>
         {
@@ -702,6 +723,15 @@ public sealed partial class SimulationView
             modelListSubtitle.text = "저장된 맵을 클릭하면 현재 편집 중인 맵으로 불러옵니다. ([길찾기] · [코스] · [리더보드] · [길찾기 AI] 통합 목록)";
         if (modelListResetBtn != null) Caption(modelListResetBtn, "맵 목록 전체 초기화");
         modelListStatus.text = "";
+        modelListResetAction = () =>
+        {
+            ConfirmResetCategory(modelListResetCategory, msg =>
+            {
+                modelListStatus.text = msg;
+                modelListStatus.color = muted;
+                modelListRefresh?.Invoke();
+            });
+        };
 
         modelListRefresh = () =>
         {

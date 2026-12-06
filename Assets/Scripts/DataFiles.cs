@@ -126,9 +126,10 @@ public sealed class NavigationModel
     public static NavigationModel Capture(LearningPolicy policy, LearningMethod method, ContinuousMap map,
         int maxSteps, bool legacy = false, bool onlyCardinal = false)
     {
+        LearningMethod actualMethod = policy != null ? policy.Method : method;
         var data = new NavigationModel
         {
-            method = method, mapKey = map.MapKey(), maxSteps = maxSteps,
+            method = actualMethod, mapKey = map.MapKey(), maxSteps = maxSteps,
             legacyAngles = legacy, cardinalOnly = onlyCardinal,
             hasTrainedWeights = true
         };

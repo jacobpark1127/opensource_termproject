@@ -751,7 +751,9 @@ public sealed partial class SimulationView
         bool visible = !weights.gameObject.activeSelf;
         if (visible) weights.SetSiblingIndex(aiResult.GetSiblingIndex() + 1);
         weights.gameObject.SetActive(visible);
-        showWeights.GetComponentInChildren<Text>().text = visible ? "가중치와 편향 접기" : "초기·최종 가중치와 편향 보기";
+        var caption = showWeights != null ? showWeights.GetComponentInChildren<Text>(true) : null;
+        if (caption != null)
+            caption.text = visible ? "가중치와 편향 접기" : "초기·최종 가중치와 편향 보기";
     }
 
     public void InitialValues(string message, float[] values = null)
@@ -776,7 +778,10 @@ public sealed partial class SimulationView
     public void Controls(bool aiMode, bool busy, bool ready)
     {
         aiResult.gameObject.SetActive(aiMode);
-        showWeights.gameObject.SetActive(aiMode && Learning != LearningMethod.QLearning);
+        bool canShowWeights = aiMode && Learning != LearningMethod.QLearning;
+        showWeights.gameObject.SetActive(canShowWeights);
+        if (!canShowWeights && weights.gameObject.activeSelf)
+            ToggleWeights();
         showWeights.interactable = !string.IsNullOrEmpty(weightsBeforeField.text) || !string.IsNullOrEmpty(weightsAfterField.text);
         stop.interactable = busy;
         demo.interactable = !busy && ready;

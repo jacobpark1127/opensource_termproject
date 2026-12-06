@@ -7,8 +7,8 @@
 Windows 64비트에서 Unity Hub나 Unity 에디터 설치 없이 바로 실행할 수 있습니다. **GitHub Releases**와 **본 저장소 루트 파일** 두 경로 모두 동일한 최신 실행 파일(`Technyong-Windows-x64.exe`)을 제공합니다.
 
 - **방법 A — GitHub Releases에서 다운로드 (권장)**
-  1. GitHub 저장소의 **[최신 릴리즈(Releases) 페이지](https://github.com/jacobpark1127/opensource/releases/latest)**로 이동합니다.
-  2. 하단 **Assets** 목록에서 **[`Technyong-Windows-x64.exe`](https://github.com/jacobpark1127/opensource/releases/download/v1.0.0/Technyong-Windows-x64.exe)**를 클릭해 다운로드합니다.
+  1. GitHub 저장소의 **[최신 릴리즈(Releases) 페이지](https://github.com/jacobpark1127/opensource_termproject/releases/latest)**로 이동합니다.
+  2. 하단 **Assets** 목록에서 **[`Technyong-Windows-x64.exe`](https://github.com/jacobpark1127/opensource_termproject/releases/latest/download/Technyong-Windows-x64.exe)**를 클릭해 다운로드합니다.
 - **방법 B — 본 저장소에서 직접 다운로드**
   1. 저장소 루트의 **[`Technyong-Windows-x64.exe`](Technyong-Windows-x64.exe)** 파일을 연 뒤 **View raw**(또는 우측 다운로드 아이콘)를 눌러 내려받습니다.
   2. 저장소를 `git clone`으로 받아 실행할 경우 Git LFS 파일(`*.exe`)이므로 `git lfs pull`을 실행해 실제 실행 파일을 받아야 합니다. (GitHub의 `Code → Download ZIP`에는 LFS 포인터만 포함될 수 있으므로 웹에서 개별 파일 다운로드 또는 GitHub Releases 이용을 권장합니다.)

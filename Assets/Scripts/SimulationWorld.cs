@@ -24,6 +24,10 @@ public sealed class SimulationWorld : MonoBehaviour
         litShader = Shader.Find("Universal Render Pipeline/Lit");
         if (litShader == null && UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline != null)
             litShader = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline.defaultShader;
+        if (surfaceShader == null)
+            surfaceShader = litShader ?? Shader.Find("Sprites/Default") ?? Shader.Find("Unlit/Color");
+        if (litShader == null)
+            litShader = surfaceShader;
         var cameraObject = new GameObject("Orbit camera", typeof(Camera));
         cameraObject.transform.SetParent(transform, false);
         CameraControl = new MapCamera(cameraObject.GetComponent<Camera>());
@@ -55,7 +59,7 @@ public sealed class SimulationWorld : MonoBehaviour
         currentCharacter = kind;
         Vector3 prevPos = character != null ? character.position : Vector3.zero;
         Quaternion prevRot = character != null ? character.rotation : Quaternion.Euler(0, 155, 0);
-        if (character != null) Destroy(character.gameObject);
+        if (character != null) DataFiles.SafeDestroy(character.gameObject);
         character = new GameObject(kind == CharacterKind.Human ? "사람" : "테크뇽").transform;
         character.SetParent(transform, false);
         TechnyongCharacter.CreateAvatar(kind, technyongPrefab, character);
@@ -64,7 +68,8 @@ public sealed class SimulationWorld : MonoBehaviour
 
     Material MaterialFor(Color color, bool lit = false)
     {
-        var material = new Material(lit && litShader != null ? litShader : surfaceShader) { color = color };
+        var shader = lit && litShader != null ? litShader : (surfaceShader != null ? surfaceShader : litShader);
+        var material = new Material(shader) { color = color };
         materials.Add(material);
         return material;
     }
@@ -79,7 +84,7 @@ public sealed class SimulationWorld : MonoBehaviour
         visual.GetComponent<Renderer>().sharedMaterial = material;
         var collider = visual.GetComponent<Collider>();
         collider.enabled = false;
-        Destroy(collider);
+        DataFiles.SafeDestroy(collider);
         return visual.transform;
     }
 
@@ -124,7 +129,7 @@ public sealed class SimulationWorld : MonoBehaviour
         foreach (var item in obstacleViews)
         {
             item.gameObject.SetActive(false);
-            Destroy(item.gameObject);
+            DataFiles.SafeDestroy(item.gameObject);
         }
         obstacleViews.Clear();
         obstacleHits.Clear();
@@ -190,8 +195,9 @@ public sealed class SimulationWorld : MonoBehaviour
 
     public void Highlight(ContinuousMap map, int selected)
     {
-        selectionLine.positionCount = selected < 0 ? 0 : 5;
-        if (selected < 0) return;
+        bool valid = map != null && selected >= 0 && selected < map.Obstacles.Count;
+        selectionLine.positionCount = valid ? 5 : 0;
+        if (!valid) return;
         int[] order = { 0, 1, 3, 2, 0 };
         for (int i = 0; i < order.Length; i++)
             selectionLine.SetPosition(i, ContinuousMap.World(map.Obstacles[selected].Corner(order[i], .05f), .045f));
@@ -247,7 +253,7 @@ public sealed class SimulationWorld : MonoBehaviour
     {
         Vector3 target = ContinuousMap.World(point);
         Vector3 direction = new Vector3(Mathf.Cos(angle), 0f, Mathf.Sin(angle));
-        Quaternion facing = Quaternion.LookRotation(direction);
+        Quaternion facing = direction.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(direction) : character.rotation;
         float elapsed = 0f;
         do
         {
@@ -255,8 +261,10 @@ public sealed class SimulationWorld : MonoBehaviour
             {
                 float dt = Time.unscaledDeltaTime;
                 elapsed += dt;
+                float stepSpeed = speed != null ? speed() : 1f;
+                if (!DataFiles.Finite(stepSpeed) || stepSpeed <= 0f) stepSpeed = 1f;
                 character.rotation = Quaternion.RotateTowards(character.rotation, facing, 1080f * dt);
-                character.position = Vector3.MoveTowards(character.position, target, speed() * dt);
+                character.position = Vector3.MoveTowards(character.position, target, stepSpeed * dt);
             }
             yield return null;
         }
@@ -266,16 +274,18 @@ public sealed class SimulationWorld : MonoBehaviour
 
     public IEnumerator Follow(IReadOnlyList<Vector2> path, Func<float> speed)
     {
+        if (path == null || path.Count == 0) yield break;
         Place(path[0]);
         for (int i = 1; i < path.Count; i++)
         {
             Vector2 direction = path[i] - path[i - 1];
+            if (direction.sqrMagnitude < 1e-8f) continue;
             yield return Move(path[i], Mathf.Atan2(direction.y, direction.x), speed);
         }
     }
 
     void OnDestroy()
     {
-        foreach (var material in materials) Destroy(material);
+        foreach (var material in materials) DataFiles.SafeDestroy(material);
     }
 }

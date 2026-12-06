@@ -419,13 +419,27 @@ public sealed class TechnyongCharacter : MonoBehaviour
         Vector3 endAxis = (centers[centers.Length - 1] - centers[centers.Length - 2]).normalized;
         vertices.Add(centers[0] - startAxis * radii[0] * .75f);
 
+        Vector3 prevAxis = startAxis;
+        Vector3 basis = Vector3.Cross(startAxis, Vector3.forward);
+        if (basis.sqrMagnitude < .01f) basis = Vector3.Cross(startAxis, Vector3.right);
+        basis.Normalize();
+
         for (int ring = 0; ring < centers.Length; ring++)
         {
             Vector3 axis = (centers[Mathf.Min(ring + 1, centers.Length - 1)] -
                 centers[Mathf.Max(ring - 1, 0)]).normalized;
-            Vector3 basis = Vector3.Cross(axis, Vector3.forward);
-            if (basis.sqrMagnitude < .01f) basis = Vector3.Cross(axis, Vector3.right);
-            basis.Normalize();
+            if (ring > 0)
+            {
+                basis = Quaternion.FromToRotation(prevAxis, axis) * basis;
+                basis -= Vector3.Dot(basis, axis) * axis;
+                if (basis.sqrMagnitude < .0001f)
+                {
+                    basis = Vector3.Cross(axis, Vector3.forward);
+                    if (basis.sqrMagnitude < .01f) basis = Vector3.Cross(axis, Vector3.right);
+                }
+                basis.Normalize();
+            }
+            prevAxis = axis;
             Vector3 normal = Vector3.Cross(axis, basis);
             for (int i = 0; i < sides; i++)
             {
@@ -467,7 +481,7 @@ public sealed class TechnyongCharacter : MonoBehaviour
 
     void OnDestroy()
     {
-        foreach (var material in materials) Destroy(material);
-        foreach (var mesh in meshes) Destroy(mesh);
+        foreach (var material in materials) DataFiles.SafeDestroy(material);
+        foreach (var mesh in meshes) DataFiles.SafeDestroy(mesh);
     }
 }

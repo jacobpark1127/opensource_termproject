@@ -12,7 +12,7 @@ public sealed class MapCamera
     readonly UniversalAdditionalCameraData renderSettings;
     Vector3 defaultCenter, center;
     float mapWidth = 8f, mapDepth = 8f;
-    float radius, zoom = 1f, yaw = -30f, pitch = 37f;
+    float radius = 7f, zoom = 1f, yaw = -30f, pitch = 37f;
     bool topDown, rotating, leftDown, panning, hasClick;
     Vector2 leftDownPos, clickScreenPos;
 
@@ -32,6 +32,7 @@ public sealed class MapCamera
         camera.nearClipPlane = .03f;
         camera.farClipPlane = 240f;
         camera.depth = 5;
+        camera.cullingMask &= ~(1 << 31);
     }
 
     public void SetViewport(Rect viewport)
@@ -87,11 +88,11 @@ public sealed class MapCamera
         bool overMap = camera.pixelRect.Contains(cursor);
         bool canStartOnMap = overMap && !pointerOverUi;
 
-        // 우클릭 드래그: 오빗 회전 (이미 3D 맵에서 시작한 회전은 UI 위로 스쳐도 버튼을 뗄 때까지 유지)
-        if (!mouse.rightButton.isPressed) rotating = false;
+        // 우클릭 드래그: 오빗 회전 (3D 시점 전용; 이미 시작한 회전은 UI 위로 스쳐도 버튼을 뗄 때까지 유지)
+        if (topDown || !mouse.rightButton.isPressed) rotating = false;
         else if (canStartOnMap && mouse.rightButton.wasPressedThisFrame) rotating = true;
 
-        if (rotating)
+        if (rotating && !topDown)
         {
             Vector2 delta = mouse.delta.ReadValue();
             Orbit(delta);
@@ -103,6 +104,15 @@ public sealed class MapCamera
             leftDown = true;
             panning = immediatePan;
             leftDownPos = cursor;
+            if (mouse.leftButton.wasReleasedThisFrame || !mouse.leftButton.isPressed)
+            {
+                if (!panning)
+                {
+                    hasClick = true;
+                    clickScreenPos = cursor;
+                }
+                leftDown = panning = false;
+            }
         }
         else if (leftDown && mouse.leftButton.isPressed)
         {

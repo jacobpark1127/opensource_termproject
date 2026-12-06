@@ -68,10 +68,11 @@ public sealed class QNetwork
 
     public static string FormatSection(float[] values, int start, int count, string format = "G6")
     {
-        if (values == null || count <= 0) return "";
-        var sb = new StringBuilder(count * 9);
+        if (values == null || count <= 0 || start < 0 || start >= values.Length) return "";
+        int limit = Mathf.Min(count, values.Length - start);
+        var sb = new StringBuilder(limit * 9);
         var culture = CultureInfo.InvariantCulture;
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < limit; i++)
         {
             if (i > 0) sb.Append(", ");
             sb.Append(values[start + i].ToString(format, culture));
@@ -113,21 +114,29 @@ public sealed class QNetwork
 
     public static int ArgMax(float[] values, int count = Output)
     {
-        int best = 0;
-        for (int a = 1; a < count; a++)
-            if (values[a] > values[best]) best = a;
-        return best;
+        if (values == null || values.Length == 0 || count <= 0) return 0;
+        int limit = Mathf.Min(count, values.Length);
+        int best = -1;
+        for (int a = 0; a < limit; a++)
+        {
+            if (float.IsNaN(values[a])) continue;
+            if (best < 0 || values[a] > values[best]) best = a;
+        }
+        return best >= 0 ? best : 0;
     }
 
     public static int ArgMaxValid(float[] values, float[] features, int count = Output)
     {
+        if (values == null || values.Length == 0 || count <= 0) return 0;
+        int limit = Mathf.Min(count, values.Length);
         int best = -1;
-        for (int a = 0; a < count; a++)
+        for (int a = 0; a < limit; a++)
         {
             if (features != null && features[Input - Output + a] > .5f) continue;
+            if (float.IsNaN(values[a])) continue;
             if (best < 0 || values[a] > values[best]) best = a;
         }
-        return best >= 0 ? best : ArgMax(values, count);
+        return best >= 0 ? best : ArgMax(values, limit);
     }
 
     // 직전 순전파의 ReLU 활성값과 출력 기울기로 파라미터 기울기를 누적한다.
@@ -152,8 +161,13 @@ public sealed class QNetwork
 
     public void ApplyGradient(float[] gradient, float rate, int batchSize)
     {
+        if (gradient == null || batchSize <= 0 || !DataFiles.Finite(rate)) return;
         for (int i = 0; i < ParameterCount; i++)
-            Parameters[i] -= rate * Mathf.Clamp(gradient[i] / batchSize, -2f, 2f);
+        {
+            float step = gradient[i] / batchSize;
+            if (!DataFiles.Finite(step)) continue;
+            Parameters[i] -= rate * Mathf.Clamp(step, -2f, 2f);
+        }
     }
 }
 

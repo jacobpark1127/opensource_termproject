@@ -56,6 +56,7 @@ public sealed class MotorSimulation : MonoBehaviour
     float trainingReward, trainingPeak, previewTime, previewEndWait;
     bool trainingAirborne, trainingEpisodeActive, fullTrainingPlayback;
     EpisodeRecording recording, pendingPreview, activePreview;
+    CharacterKind trainingChar;
     MotorModel pendingFinalModel;
     MotorEarlyStopper motorEarlyStopper;
     bool motorEarlyStopped, pairHasFirst, pairFirstSuccess, pairFirstFell;
@@ -92,6 +93,7 @@ public sealed class MotorSimulation : MonoBehaviour
     public bool IsRunning => run != RunKind.Idle;
     public MotorTask CurrentTask => task;
     public bool IsCourseMode => isCourseMode;
+    public bool IsExternalNavigation => externalNavigation;
     public ContinuousMap CurrentCourseMap => courseEditor.Map;
     public bool HasUnsavedTrainedModelFor(MotorTask kind) =>
         lastTrainedModel != null && !lastTrainedSaved && lastTrainedTask == kind && lastTrainedChar == CurrentChar;
@@ -179,13 +181,15 @@ public sealed class MotorSimulation : MonoBehaviour
 
     public void ApplyCharacterKind(CharacterKind kind)
     {
-        if (!visible) return;
+        if (!visible || externalNavigation) return;
         view.HideCourseResultModal();
         view.HideTrainingResultModal();
         if (run == RunKind.Training || run == RunKind.TrainingFinalDemo)
             FinishTraining($"캐릭터를 {(kind == CharacterKind.Human ? "사람" : "테크뇽")}(으)로 변경해 학습을 중지했습니다.", false);
         else if (run != RunKind.Idle)
             FinishTrial("캐릭터 변경으로 중지", false, manualStop: true);
+        crossings.Clear();
+        nextCrossingIndex = 0;
 
         if (isCourseMode)
         {
@@ -213,6 +217,8 @@ public sealed class MotorSimulation : MonoBehaviour
         DisposeBgStage();
         run = RunKind.Idle;
         visible = paused = isCourseMode = externalNavigation = false;
+        crossings.Clear();
+        nextCrossingIndex = 0;
         ClearTrainingPlayback();
         pendingFinalModel = null;
         replayingTrainedResult = false;
@@ -279,6 +285,7 @@ public sealed class MotorSimulation : MonoBehaviour
     // --- 최종 장애물 달리기 코스 맵 편집 ---
     public void SelectCourseTool(MapTool tool)
     {
+        if (run != RunKind.Idle) return;
         courseEditor.Tool = tool;
         string msg;
         switch (tool)
@@ -294,6 +301,7 @@ public sealed class MotorSimulation : MonoBehaviour
 
     public void SelectCourseKind(ObstacleKind kind)
     {
+        if (run != RunKind.Idle) return;
         courseEditor.Kind = kind;
         SelectCourseTool(MapTool.Place);
     }
@@ -486,6 +494,9 @@ public sealed class MotorSimulation : MonoBehaviour
         if (!CheckTarget()) return;
 
         PreparePracticeStage();
+        crossings.Clear();
+        nextCrossingIndex = 0;
+        trainingChar = CurrentChar;
         fullTrainingPlayback = view.MotorFullPlayback;
         if (!fullTrainingPlayback) PrepareBackgroundStage();
         ClearTrainingPlayback();
@@ -505,7 +516,6 @@ public sealed class MotorSimulation : MonoBehaviour
             : (settings.episodes <= 10 ? 1 : Mathf.CeilToInt(settings.episodes / 9f));
         nextPreviewEpisode = 1;
         pendingFinalModel = null;
-        lastTrainedSaved = false;
         lastTrainedEarlyStopped = false;
         lastTrainedEarlyStopReason = "";
         replayingTrainedResult = false;
@@ -558,13 +568,15 @@ public sealed class MotorSimulation : MonoBehaviour
         pairFirstReward = 0f;
         lastTrainedEarlyStopped = false;
         lastTrainedEarlyStopReason = "";
-        lastTrainedSaved = false;
         replayingTrainedResult = false;
         pendingFinalModel = null;
 
         start = lastTrainedStart;
         target = lastTrainedTarget;
         PreparePracticeStage();
+        crossings.Clear();
+        nextCrossingIndex = 0;
+        trainingChar = lastTrainedChar;
         fullTrainingPlayback = view.MotorFullPlayback;
         if (!fullTrainingPlayback) PrepareBackgroundStage();
         ClearTrainingPlayback();
@@ -679,6 +691,8 @@ public sealed class MotorSimulation : MonoBehaviour
         target = task == MotorTask.Walk ? view.WalkTarget : JumpGoalPoint;
         if (!CheckTarget()) return;
         PreparePracticeStage();
+        crossings.Clear();
+        nextCrossingIndex = 0;
         string chosenModelLabel = view.MotorDemoSource == MotorSource.Prepared
             ? "기본 추천 버전"
             : $"사용자 학습 버전 ({SelectedMotorModelLabel(task)})";
@@ -888,6 +902,11 @@ public sealed class MotorSimulation : MonoBehaviour
     {
         var ch = CurrentChar;
         var model = models[(int)ch, (int)kind];
+        if (model != null && !model.Compatible(kind, ch))
+        {
+            models[(int)ch, (int)kind] = null;
+            model = null;
+        }
         if (model == null)
         {
             var saved = ModelLibrary.ListMotorModels(kind, ch);
@@ -1007,8 +1026,7 @@ public sealed class MotorSimulation : MonoBehaviour
     {
         if (run == RunKind.Training || run == RunKind.TrainingFinalDemo)
         {
-            bool hasModel = replayingTrainedResult ? lastTrainedModel != null : (optimizer != null && optimizer.Pairs > 0);
-            FinishTraining("학습을 중지했습니다.", showResultModal: hasModel, demoSuccess: false, demoOutcome: "중지");
+            FinishTraining("학습을 중지했습니다.", showResultModal: false, demoSuccess: false, demoOutcome: "중지");
         }
         else if (run != RunKind.Idle)
             FinishTrial("중지", false, manualStop: true);
@@ -1034,7 +1052,9 @@ public sealed class MotorSimulation : MonoBehaviour
         view.UpdateMotorTrainingProgress(false, 0, 0, 0, maxPreviews, false, false, "");
         view.MotorControls(false, false);
 
-        var ch = CurrentChar;
+        var ch = replayingTrainedResult && lastTrainedModel != null
+            ? lastTrainedChar
+            : (pendingFinalModel != null ? pendingFinalModel.character : trainingChar);
         MotorModel saved = null;
         if (replayingTrainedResult && lastTrainedModel != null)
         {
@@ -1042,6 +1062,8 @@ public sealed class MotorSimulation : MonoBehaviour
         }
         else if (optimizer != null && optimizer.Pairs > 0)
         {
+            if (pendingFinalModel == null && optimizer.HasBestCenter)
+                optimizer.RestoreBestCenter();
             saved = pendingFinalModel ?? BuildTrainedModel(ch);
             lastTrainedModel = saved;
             lastTrainedTask = task;
@@ -1331,6 +1353,9 @@ public sealed class MotorSimulation : MonoBehaviour
         if (settings == null) settings = MotorSettings.Recommended(task, lastTrainedChar);
         settings.steps = Mathf.Clamp(lastTrainedSteps, 40, 2400);
         PreparePracticeStage();
+        crossings.Clear();
+        nextCrossingIndex = 0;
+        trainingChar = lastTrainedChar;
         replayingTrainedResult = true;
         pendingFinalModel = lastTrainedModel;
 
@@ -1355,7 +1380,7 @@ public sealed class MotorSimulation : MonoBehaviour
         saved.maxEpisodeTicks = settings.steps;
         saved.hasTrainedWeights = true;
         saved.hasSettings = settings != null;
-        saved.savedSettings = settings;
+        saved.savedSettings = ModelLibrary.CloneMotorSettings(settings);
         saved.savedWalkTarget = task == MotorTask.Walk ? target : (view != null ? view.WalkTarget : new Vector2(5, 8));
         saved.savedShowAllEpisodes = fullTrainingPlayback;
         return saved;
@@ -1510,11 +1535,16 @@ public sealed class MotorSimulation : MonoBehaviour
 
     void CompleteTraining()
     {
-        if (optimizer != null && optimizer.HasBestCenter)
+        if (optimizer == null || optimizer.Pairs <= 0)
+        {
+            FinishTraining("학습을 완료했습니다.", showResultModal: false);
+            return;
+        }
+        if (optimizer.HasBestCenter)
             optimizer.RestoreBestCenter();
-        var trained = BuildTrainedModel(CurrentChar);
-        models[(int)CurrentChar, (int)task] = trained;
-        selectedModelNames[(int)CurrentChar, (int)task] = null;
+        var trained = BuildTrainedModel(trainingChar);
+        models[(int)trainingChar, (int)task] = trained;
+        selectedModelNames[(int)trainingChar, (int)task] = null;
         view?.RefreshSelectedModelLabels();
         StartTrainingFinalDemo(trained);
     }
@@ -1794,7 +1824,9 @@ public sealed class MotorSimulation : MonoBehaviour
             if (run == RunKind.TrainingFinalDemo)
             {
                 string doneLabel = motorEarlyStopped
-                    ? $"조기 종료 ({episodes}/{settings.episodes}회 수렴)"
+                    ? (settings.episodes > 0
+                        ? $"조기 종료 ({episodes}/{settings.episodes}회 수렴)"
+                        : $"조기 종료 ({episodes}회 수렴)")
                     : $"학습 완료 ({episodes}회)";
                 FinishTraining(doneLabel, showResultModal: true, demoSuccess: !stage.Fell && success, demoOutcome: result);
             }
@@ -1962,8 +1994,11 @@ public sealed class MotorSimulation : MonoBehaviour
                 ? $"  ·  점프 {(nextCrossingIndex >= crossings.Count ? "성공" : $"{nextCrossingIndex}/{crossings.Count}")}"
                 : $"  ·  점프 {(jumped || (crossings.Count > 0 && nextCrossingIndex >= crossings.Count) ? "성공" : "미완료")}")
             : "";
-        string gaitLabel = (walk != null && (run == RunKind.WalkDemo || run == RunKind.Course || run == RunKind.Training || run == RunKind.TrainingFinalDemo))
-            ? $"  ·  {(walk.RunningGait ? "달리기" : "걷기")}" : "";
+        var gaitPolicy = (run == RunKind.Training && task == MotorTask.Walk) ? trainingPolicy
+            : ((task == MotorTask.Walk || isCourseMode) ? walk : null);
+        string gaitLabel = (gaitPolicy != null &&
+            (run == RunKind.WalkDemo || run == RunKind.Course || run == RunKind.Training || run == RunKind.TrainingFinalDemo))
+            ? $"  ·  {(gaitPolicy.RunningGait ? "달리기" : "걷기")}" : "";
         string timeLabel = isCourseMode ? $"시간 {time:F2}/{courseTimeLimit:F0}초" : $"시간 {time:F2}초";
         return $"{score}{timeLabel}  ·  이동 거리 {distance:F2}  ·  최고 몸통 {peak:F2}{gaitLabel}\n" +
             $"장애물 충돌 {(stage != null ? stage.Collisions : 0)}회  ·  넘어짐 {(stage != null && stage.Fell ? 1 : 0)}회{jumpResult}\n{sources}";

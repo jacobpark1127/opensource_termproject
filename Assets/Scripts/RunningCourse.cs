@@ -307,6 +307,60 @@ public static class RunningCourse
         return best;
     }
 
+    static bool TryConnectSegment(ContinuousMap map, Vector2 from, Vector2 to, SearchMethod method,
+        out List<Vector2> segment, int ignoreHurdle = -1)
+    {
+        segment = null;
+        if (Vector2.Distance(from, to) < 1e-4f)
+        {
+            segment = new List<Vector2> { from };
+            return true;
+        }
+
+        if (SegmentClearWithMargin(map, from, to, CourseCornerPadding, ignoreHurdle))
+        {
+            segment = new List<Vector2> { from, to };
+            return true;
+        }
+
+        var searchMap = MapData.Capture(map).Restore();
+        bool removedHurdle = false;
+        MapObstacle ignored = default;
+        if (ignoreHurdle >= 0 && ignoreHurdle < searchMap.Obstacles.Count)
+        {
+            ignored = searchMap.Obstacles[ignoreHurdle];
+            searchMap.RemoveObstacle(ignoreHurdle);
+            removedHurdle = true;
+        }
+
+        if (searchMap.RestoreEndpoints(from, to))
+        {
+            var found = VisibilitySearch.Find(searchMap, method, CourseCornerPadding).Path;
+            if (found.Count >= 2 && (!removedHurdle || !CrossesHurdleCore(found, ignored)))
+            {
+                segment = found;
+                return true;
+            }
+        }
+
+        bool directClear = ignoreHurdle >= 0
+            ? map.SegmentClearIgnoring(from, to, ignoreHurdle)
+            : map.SegmentClear(from, to);
+        if (directClear && (!removedHurdle || !ignored.Intersects(from, to, 0f)))
+        {
+            segment = new List<Vector2> { from, to };
+            return true;
+        }
+        return false;
+    }
+
+    static bool CrossesHurdleCore(IReadOnlyList<Vector2> pts, MapObstacle hurdle)
+    {
+        for (int i = 1; i < pts.Count; i++)
+            if (hurdle.Intersects(pts[i - 1], pts[i], 0f)) return true;
+        return false;
+    }
+
     static bool SegmentClearWithMargin(ContinuousMap map, Vector2 from, Vector2 to, float extraMargin, int ignoreIndex = -1)
     {
         if (ignoreIndex >= 0)
@@ -364,25 +418,15 @@ public static class RunningCourse
 
                 Vector2 entryTarget = map.PointClear(align) && map.SegmentClearIgnoring(align, approach, hi) ? align :
                     (map.PointClear(preLaunch) && map.SegmentClearIgnoring(preLaunch, approach, hi) ? preLaunch : approach);
-                var firstMap = MapData.Capture(map).Restore();
-                var secondMap = MapData.Capture(map).Restore();
-                if (!firstMap.RestoreEndpoints(map.Start, entryTarget) || !secondMap.RestoreEndpoints(exit, map.Goal)) continue;
-
-                var wayIn = VisibilitySearch.Find(firstMap, method, CourseCornerPadding).Path;
-                var wayOut = VisibilitySearch.Find(secondMap, method, CourseCornerPadding).Path;
-                if (wayIn.Count < 2 || wayOut.Count < 2) continue;
+                int inIgnore = entryTarget == approach ? hi : -1;
+                if (!TryConnectSegment(map, map.Start, entryTarget, method, out var wayIn, inIgnore) ||
+                    !TryConnectSegment(map, exit, map.Goal, method, out var wayOut, hi)) continue;
+                if (wayIn.Count < 1 || wayOut.Count < 1) continue;
 
                 var candidate = new List<Vector2>(wayIn);
-                int launchIndex;
-                if (entryTarget != approach)
-                {
-                    launchIndex = candidate.Count;
+                if (candidate.Count < 2 || Vector2.Distance(candidate[candidate.Count - 1], approach) > 1e-4f)
                     candidate.Add(approach);
-                }
-                else
-                {
-                    launchIndex = candidate.Count - 1;
-                }
+                int launchIndex = candidate.Count - 1;
                 candidate.AddRange(wayOut);
                 float len = PathLength(candidate);
                 if (len < bestLength)
@@ -421,6 +465,7 @@ public static class RunningCourse
             .CompareTo(Vector2.Dot(map.Obstacles[b].Position - map.Start, goalDir)));
 
         Vector2 current = map.Start;
+        int protectedCount = 1;
         for (int idx = 0; idx < hurdleIndices.Count; idx++)
         {
             int hi = hurdleIndices[idx];
@@ -432,38 +477,24 @@ public static class RunningCourse
 
             Vector2 entryTarget = map.PointClear(align) && map.SegmentClearIgnoring(align, approach, hi) ? align :
                 (map.PointClear(preLaunch) && map.SegmentClearIgnoring(preLaunch, approach, hi) ? preLaunch : approach);
-            List<Vector2> seg;
-            var segMap = MapData.Capture(map).Restore();
-            if (segMap.RestoreEndpoints(current, entryTarget))
-                seg = VisibilitySearch.Find(segMap, method, CourseCornerPadding).Path;
-            else if (entryTarget == approach && map.SegmentClearIgnoring(current, approach, hi))
-                seg = new List<Vector2> { current, approach };
-            else
+            int inIgnore = entryTarget == approach ? hi : -1;
+            if (!TryConnectSegment(map, current, entryTarget, method, out var seg, inIgnore) || seg.Count < 1)
                 return false;
-            if (seg.Count < 2) return false;
 
             if (route.Count == 0) route.AddRange(seg);
             else for (int k = 1; k < seg.Count; k++) route.Add(seg[k]);
 
-            int launchIndex;
-            if (entryTarget != approach)
-            {
-                launchIndex = route.Count;
+            if (route.Count <= protectedCount || Vector2.Distance(route[route.Count - 1], approach) > 1e-4f)
                 route.Add(approach);
-            }
-            else
-            {
-                launchIndex = route.Count - 1;
-            }
+            int launchIndex = route.Count - 1;
             route.Add(exit);
             crossings.Add(new HurdleCrossing(hi, launchIndex, hurdle.Position, dir, approach, exit));
+            protectedCount = route.Count;
             current = exit;
         }
 
-        var lastMap = MapData.Capture(map).Restore();
-        if (!lastMap.RestoreEndpoints(current, map.Goal)) return false;
-        var tail = VisibilitySearch.Find(lastMap, method, CourseCornerPadding).Path;
-        if (tail.Count < 2) return false;
+        if (!TryConnectSegment(map, current, map.Goal, method, out var tail, hurdleIndices[hurdleIndices.Count - 1]) || tail.Count < 1)
+            return false;
         for (int k = 1; k < tail.Count; k++) route.Add(tail[k]);
         return true;
     }
@@ -489,6 +520,8 @@ public static class RunningCourse
 
         route.Add(path[0]);
         var handled = new HashSet<int>();
+        int protectedCount = 1;
+        int lastClearedHurdle = -1;
         for (int s = 1; s < path.Count; s++)
         {
             Vector2 from = route[route.Count - 1];
@@ -507,26 +540,19 @@ public static class RunningCourse
 
             if (hitHurdle < 0)
             {
-                if (SegmentClearWithMargin(map, from, to, CourseCornerPadding))
+                if (SegmentClearWithMargin(map, from, to, CourseCornerPadding, lastClearedHurdle))
+                {
+                    if (Vector2.Distance(from, to) > 1e-4f) route.Add(to);
+                }
+                else if (TryConnectSegment(map, from, to, SearchMethod.AStar, out var seg, lastClearedHurdle) && seg.Count >= 2)
+                {
+                    for (int k = 1; k < seg.Count; k++) route.Add(seg[k]);
+                }
+                else if (Vector2.Distance(from, to) > 1e-4f)
                 {
                     route.Add(to);
                 }
-                else
-                {
-                    var segMap = MapData.Capture(map).Restore();
-                    if (segMap.RestoreEndpoints(from, to))
-                    {
-                        var seg = VisibilitySearch.Find(segMap, SearchMethod.AStar, CourseCornerPadding).Path;
-                        if (seg.Count >= 2)
-                            for (int k = 1; k < seg.Count; k++) route.Add(seg[k]);
-                        else
-                            route.Add(to);
-                    }
-                    else
-                    {
-                        route.Add(to);
-                    }
-                }
+                lastClearedHurdle = -1;
                 continue;
             }
 
@@ -536,12 +562,12 @@ public static class RunningCourse
             CrossingPoints(hurdle, dirSign, character, out var approach, out var exit, out var align, out var preLaunch, out var dir);
             if (!map.SegmentClearIgnoring(approach, exit, hitHurdle)) return false;
 
-            // 직진 도약 안정화를 위해 align 지점을 우선 확보하고, 이미 align을 지나쳤거나 허들에 너무 가까운 앞선 웨이포인트는 되감는다.
+            // 직진 도약 안정화를 위해 align 지점을 우선 확보하되, 이미 확정된 이전 허들의 웨이포인트는 되감지 않는다.
             Vector2 entryTarget = map.PointClear(align) && map.SegmentClearIgnoring(align, approach, hitHurdle) ? align :
                 (map.PointClear(preLaunch) && map.SegmentClearIgnoring(preLaunch, approach, hitHurdle) ? preLaunch : approach);
 
             float minDistFromHurdle = Vector2.Distance(entryTarget, hurdle.Position) + .35f;
-            while (route.Count > 1)
+            while (route.Count > protectedCount)
             {
                 Vector2 last = route[route.Count - 1];
                 if (Vector2.Dot(last - entryTarget, dir) > -.25f || Vector2.Distance(last, hurdle.Position) < minDistFromHurdle)
@@ -553,29 +579,25 @@ public static class RunningCourse
 
             if (entryTarget != approach)
             {
-                if (SegmentClearWithMargin(map, from, entryTarget, CourseCornerPadding))
+                if (SegmentClearWithMargin(map, from, entryTarget, CourseCornerPadding, lastClearedHurdle))
                 {
                     if (Vector2.Distance(from, entryTarget) > .15f) route.Add(entryTarget);
                 }
-                else
+                else if (TryConnectSegment(map, from, entryTarget, SearchMethod.AStar, out var bridge, lastClearedHurdle))
                 {
-                    var bridgeMap = MapData.Capture(map).Restore();
-                    if (bridgeMap.RestoreEndpoints(from, entryTarget))
-                    {
-                        var bridge = VisibilitySearch.Find(bridgeMap, SearchMethod.AStar, CourseCornerPadding).Path;
-                        if (bridge.Count >= 2)
-                            for (int k = 1; k < bridge.Count; k++) route.Add(bridge[k]);
-                        else if (!map.SegmentClearIgnoring(from, approach, hitHurdle)) return false;
-                    }
-                    else if (!map.SegmentClearIgnoring(from, approach, hitHurdle)) return false;
+                    for (int k = 1; k < bridge.Count; k++) route.Add(bridge[k]);
+                }
+                else if (!map.SegmentClearIgnoring(from, approach, hitHurdle))
+                {
+                    return false;
                 }
             }
-            else if (!SegmentClearWithMargin(map, from, approach, CourseCornerPadding, hitHurdle))
+            else if (!TryConnectSegment(map, from, approach, SearchMethod.AStar, out var bridge, hitHurdle))
             {
-                var bridgeMap = MapData.Capture(map).Restore();
-                if (!bridgeMap.RestoreEndpoints(from, approach)) return false;
-                var bridge = VisibilitySearch.Find(bridgeMap, SearchMethod.AStar, CourseCornerPadding).Path;
-                if (bridge.Count < 2) return false;
+                return false;
+            }
+            else
+            {
                 for (int k = 1; k < bridge.Count; k++) route.Add(bridge[k]);
             }
 
@@ -585,18 +607,35 @@ public static class RunningCourse
                     Vector2.Dot(path[nextIdx] - exit, dir) < .25f))
                 nextIdx++;
 
-            int launchIndex = route.Count;
-            route.Add(approach);
+            if (route.Count <= protectedCount || Vector2.Distance(route[route.Count - 1], approach) > 1e-4f)
+                route.Add(approach);
+            int launchIndex = route.Count - 1;
             route.Add(exit);
             crossings.Add(new HurdleCrossing(hitHurdle, launchIndex, hurdle.Position, dir, approach, exit));
+            protectedCount = route.Count;
+            lastClearedHurdle = hitHurdle;
 
-            if (!SegmentClearWithMargin(map, exit, path[nextIdx], CourseCornerPadding, hitHurdle))
+            // (exit, path[nextIdx]) 구간에 아직 처리하지 않은 다음 허들이 있으면 우회하지 않고 다음 루프에서 허들 도약을 삽입한다.
+            bool anotherHurdleAhead = false;
+            foreach (int hi in hurdleIndices)
             {
-                var tailMap = MapData.Capture(map).Restore();
-                if (!tailMap.RestoreEndpoints(exit, path[nextIdx])) return false;
-                var tail = VisibilitySearch.Find(tailMap, SearchMethod.AStar, CourseCornerPadding).Path;
-                if (tail.Count < 2) return false;
+                if (!handled.Contains(hi) && map.Obstacles[hi].Intersects(exit, path[nextIdx], ContinuousMap.Radius))
+                {
+                    anotherHurdleAhead = true;
+                    break;
+                }
+            }
+
+            if (anotherHurdleAhead)
+            {
+                s = nextIdx - 1;
+            }
+            else if (!SegmentClearWithMargin(map, exit, path[nextIdx], CourseCornerPadding, hitHurdle))
+            {
+                if (!TryConnectSegment(map, exit, path[nextIdx], SearchMethod.AStar, out var tail, hitHurdle))
+                    return false;
                 for (int k = 1; k < tail.Count; k++) route.Add(tail[k]);
+                lastClearedHurdle = -1;
                 s = nextIdx;
             }
             else

@@ -113,7 +113,7 @@ public sealed class HumanoidCharacter : MonoBehaviour
 
     void OnDestroy()
     {
-        foreach (var material in materials) Destroy(material);
-        foreach (var mesh in meshes) Destroy(mesh);
+        foreach (var material in materials) DataFiles.SafeDestroy(material);
+        foreach (var mesh in meshes) DataFiles.SafeDestroy(mesh);
     }
 }

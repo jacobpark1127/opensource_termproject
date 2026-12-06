@@ -5,32 +5,79 @@ using UnityEngine;
 
 public static class DataFiles
 {
-    public static void Save<T>(string name, T value)
+    static string RootFolder => Path.Combine(Application.persistentDataPath, "Technyong");
+
+    public static string SafePathUnderRoot(string relativeName)
     {
-        string folder = Path.Combine(Application.persistentDataPath, "Technyong");
-        Directory.CreateDirectory(folder);
-        string path = Path.Combine(folder, name + ".json");
+        if (string.IsNullOrWhiteSpace(relativeName) || Path.IsPathRooted(relativeName))
+            throw new InvalidDataException("유효하지 않은 저장 파일 경로입니다.");
+        string rootFull = Path.GetFullPath(RootFolder);
+        string rootPrefix = rootFull.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+            ? rootFull : rootFull + Path.DirectorySeparatorChar;
+        string full = Path.GetFullPath(Path.Combine(rootFull, relativeName + ".json"));
+        var comparison = Application.platform == RuntimePlatform.WindowsEditor ||
+                         Application.platform == RuntimePlatform.WindowsPlayer
+            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!full.StartsWith(rootPrefix, comparison))
+            throw new InvalidDataException("저장 폴더 밖의 경로에는 접근할 수 없습니다.");
+        return full;
+    }
+
+    public static void WriteJsonAtomic<T>(string path, T value)
+    {
+        string dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         string temporary = path + ".tmp";
         File.WriteAllText(temporary, JsonUtility.ToJson(value, true));
-        if (File.Exists(path)) File.Delete(path);
-        File.Move(temporary, path);
+        try
+        {
+            if (File.Exists(path))
+            {
+                try
+                {
+                    File.Replace(temporary, path, null);
+                }
+                catch (PlatformNotSupportedException)
+                {
+                    File.Delete(path);
+                    File.Move(temporary, path);
+                }
+            }
+            else
+            {
+                File.Move(temporary, path);
+            }
+        }
+        catch
+        {
+            try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+            throw;
+        }
+    }
+
+    public static void Save<T>(string name, T value)
+    {
+        WriteJsonAtomic(SafePathUnderRoot(name), value);
     }
 
     public static T Load<T>(string name) where T : class
     {
-        string file = Path.Combine(Application.persistentDataPath, "Technyong", name + ".json");
+        string file = SafePathUnderRoot(name);
         if (!File.Exists(file)) throw new InvalidDataException("아직 저장된 항목이 없습니다.");
         T value = JsonUtility.FromJson<T>(File.ReadAllText(file));
         if (value == null) throw new InvalidDataException("저장 데이터의 형식을 읽을 수 없습니다.");
         return value;
     }
 
-    public static bool Exists(string name) =>
-        File.Exists(Path.Combine(Application.persistentDataPath, "Technyong", name + ".json"));
+    public static bool Exists(string name)
+    {
+        try { return File.Exists(SafePathUnderRoot(name)); }
+        catch (InvalidDataException) { return false; }
+    }
 
     public static bool Delete(string name)
     {
-        string path = Path.Combine(Application.persistentDataPath, "Technyong", name + ".json");
+        string path = SafePathUnderRoot(name);
         if (!File.Exists(path)) return false;
         File.Delete(path);
         return true;
@@ -45,6 +92,13 @@ public static class DataFiles
     }
 
     public static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
+    public static void SafeDestroy(UnityEngine.Object obj)
+    {
+        if (obj == null) return;
+        if (Application.isPlaying) UnityEngine.Object.Destroy(obj);
+        else UnityEngine.Object.DestroyImmediate(obj);
+    }
 }
 
 [Serializable]
@@ -126,7 +180,9 @@ public sealed class NavigationModel
     public static NavigationModel Capture(LearningPolicy policy, LearningMethod method, ContinuousMap map,
         int maxSteps, bool legacy = false, bool onlyCardinal = false)
     {
-        LearningMethod actualMethod = policy != null ? policy.Method : method;
+        if (policy == null) throw new ArgumentNullException(nameof(policy));
+        if (map == null) throw new ArgumentNullException(nameof(map));
+        LearningMethod actualMethod = policy.Method;
         var data = new NavigationModel
         {
             method = actualMethod, mapKey = map.MapKey(), maxSteps = maxSteps,
@@ -138,7 +194,14 @@ public sealed class NavigationModel
             data.bins = table.Bins;
             data.parameters = table.Export();
         }
-        else data.parameters = (float[])policy.Network.Parameters.Clone();
+        else if (policy.Network != null)
+        {
+            data.parameters = (float[])policy.Network.Parameters.Clone();
+        }
+        else
+        {
+            throw new InvalidOperationException("신경망 가중치가 없는 정책은 저장할 수 없습니다.");
+        }
         return data;
     }
 
@@ -151,7 +214,11 @@ public sealed class NavigationModel
 
     public bool HasValidSettings() =>
         hasSettings && savedSettings != null && savedSettings.version == 1 &&
-        savedSettings.values != null && savedSettings.values.Length == 10;
+        savedSettings.values != null && savedSettings.values.Length == SimulationView.NavigationFields.Length &&
+        savedSettings.drive >= 0 && savedSettings.drive <= 2 &&
+        Enum.IsDefined(typeof(LearningMethod), savedSettings.learning) &&
+        Enum.IsDefined(typeof(SearchMethod), savedSettings.search) &&
+        (savedSettings.parameters == null || savedSettings.parameters.Length <= 24000);
 
     public void Validate()
     {
@@ -163,8 +230,8 @@ public sealed class NavigationModel
             throw new InvalidDataException("저장한 학습한 AI 길찾기 모델의 알고리즘·공간·파라미터 형식이 맞지 않습니다.");
     }
 
-    bool MatchesMapKey(ContinuousMap map) =>
-        mapKey == map.MapKey() || mapKey == RunningCourse.MapWithoutHurdles(map).MapKey();
+    public bool MatchesMapKey(ContinuousMap map) =>
+        map != null && (mapKey == map.MapKey() || mapKey == RunningCourse.MapWithoutHurdles(map).MapKey());
 
     static ContinuousMap MapForNavigation(ContinuousMap map)
     {
@@ -211,7 +278,7 @@ public sealed class NavigationModel
             return false;
         }
 
-        var policy = CreatePolicy(evalMap);
+        var policy = CreatePolicy(map);
         int actionCount = cardinalOnly ? 4 : ContinuousMap.ActionCount;
         int stepBudget = Mathf.Max(maxSteps, 160);
         var recentPositions = new List<Vector2>(stepBudget + 1) { evalMap.Start };

@@ -66,6 +66,12 @@ public static class CoreUnitTests
             ("ContinuousMap_BoundaryAdjacentGoalPotentialAndObserve", TestBoundaryAdjacentGoalPotentialAndObserve),
             ("ModelLibrary_CharacterScopedMotorCategoryReset", TestCharacterScopedMotorReset),
             ("SimulationView_WeightsAutoCloseWhenShowWeightsInactive", TestWeightsAutoCloseNoNre),
+            ("RL_TruncationBootstrapCheckpointSyncAndLrFloor", TestRlTruncationBootstrapAndCheckpointSync),
+            ("ContinuousMap_StepInsideGoalAndInvalidScale", TestContinuousMapStepInsideGoalAndScaleGuard),
+            ("RunningCourse_SequentialHurdlesAndCloseStartGoal", TestRunningCourseSequentialHurdlesWithHurdle),
+            ("ModelLibrary_LegacySyncMapMismatchAndPathSafety", TestModelLibraryLegacySyncAndPathSafety),
+            ("UI_NanGuardAndHeadlessMotorStage", TestViewNanGuardAndHeadlessStage),
+            ("DefensiveGuards_QNetworkRigMapAndCapture", TestDefensiveGuardsLowFixes),
         };
 
         passed = 0;
@@ -1978,6 +1984,262 @@ public static class CoreUnitTests
         {
             if (host != null) UnityEngine.Object.DestroyImmediate(host);
         }
+    }
+
+    static void TestRlTruncationBootstrapAndCheckpointSync()
+    {
+        var map = new ContinuousMap(8, 8);
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+
+        // 1) Q-learning: 학습률 0.01f가 0.06f로 강제 상향되지 않아야 하며, 시간초과(terminal=true, reached=false)에서도 부트스트랩해야 함
+        var qCfg = LearningSettings.Recommended(LearningMethod.QLearning);
+        qCfg.LearningRate = 0.01f;
+        var qPol = LearningPolicy.Create(LearningMethod.QLearning, qCfg, map, new System.Random(1));
+        var s0 = map.Observe(new Vector2(2f, 2f), false, false);
+        var s1 = map.Observe(new Vector2(3f, 2f), false, false);
+        var s2 = map.Observe(map.Goal, false, false);
+        var act = new Steering(0, 0f);
+        qPol.Observe(s1, act, 10f, s2, terminal: true, reached: true);
+        float[][] qVals = (float[][])qPol.GetType().GetField("values", flags).GetValue(qPol);
+        Assert(qVals[s1.FineBin][0] < 0.2f, $"Q-learning lr=0.01 must not be forced up to 0.06, got Q={qVals[s1.FineBin][0]:F4}.");
+
+        float beforeTrunc = qVals[s0.FineBin][0];
+        qPol.Observe(s0, act, 0f, s1, terminal: true, reached: false);
+        Assert(qVals[s0.FineBin][0] > beforeTrunc, "Time-limit truncation (terminal=true, reached=false) must bootstrap from next state.");
+
+        // 2) REINFORCE / DQN 체크포인트 캡처·복원이 target / critic / targetCritic까지 함께 복원해야 함
+        foreach (var method in new[] { LearningMethod.Dqn, LearningMethod.Reinforce })
+        {
+            var cfg = LearningSettings.Recommended(method);
+            var pol = LearningPolicy.Create(method, cfg, map, new System.Random(7));
+            object cp = pol.CaptureCheckpoint();
+            var ns0 = map.Observe(map.Start, false, true);
+            var ns1 = map.Observe(new Vector2(3f, 3f), false, true);
+            for (int i = 0; i < 40; i++)
+                pol.Observe(ns0, act, 1f, ns1, terminal: i == 39, reached: false);
+
+            var auxField = method == LearningMethod.Dqn ? "target" : "targetCritic";
+            var auxNet = (QNetwork)pol.GetType().GetField(auxField, flags).GetValue(pol);
+            float[] beforeRestore = (float[])auxNet.Parameters.Clone();
+
+            pol.RestoreCheckpoint(cp);
+            float[] afterRestore = (float[])auxNet.Parameters.Clone();
+            Assert(!ArraysEqual(beforeRestore, afterRestore, 1e-7f), $"{method} RestoreCheckpoint must also restore {auxField}.");
+        }
+    }
+
+    static void TestContinuousMapStepInsideGoalAndScaleGuard()
+    {
+        var map = new ContinuousMap(10, 10);
+        // Scale <= 0 장애물은 거부되어야 함
+        Assert(!map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(5f, 5f), 0f, 0f), out _),
+            "TryObstacle must reject zero scale.");
+        Assert(!map.TryObstacle(-1, new MapObstacle(ObstacleKind.Crate, new Vector2(5f, 5f), 0f, -1f), out _),
+            "TryObstacle must reject negative scale.");
+
+        // GoalRadius 내부 시작점에서도 Step이 목표를 지나치지 않고 reached=true를 반환해야 함
+        Vector2 insideGoal = map.Goal + new Vector2(0.12f, 0f);
+        Assert(map.Step(insideGoal, 0f, out var nextPos, out bool reached) && reached,
+            "Step starting inside GoalRadius must report reached=true.");
+        Assert(Vector2.Distance(nextPos, map.Goal) <= ContinuousMap.GoalRadius + 0.01f,
+            "Step starting inside GoalRadius must not overshoot outside goal.");
+    }
+
+    static void TestRunningCourseSequentialHurdlesWithHurdle()
+    {
+        // 복도형 2연속 허들 코스에서 WithHurdle(AI 경로)이 이전 허들의 LaunchWaypointIndex를 훼손하지 않고 2개 모두 삽입해야 함
+        var map = new ContinuousMap(10, 16);
+        Assert(map.TryEndpoint(new Vector2(5f, 2.0f), true, out _), "Start failed.");
+        Assert(map.TryEndpoint(new Vector2(5f, 14.0f), false, out _), "Goal failed.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(1.74f, 6.0f), 0f, 1.08f), out _), "H1 left wall.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(8.26f, 6.0f), 0f, 1.08f), out _), "H1 right wall.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Hurdle, new Vector2(5f, 6.0f), 0f, 1f), out _), "H1.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(1.74f, 9.2f), 0f, 1.08f), out _), "H2 left wall.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Wall, new Vector2(8.26f, 9.2f), 0f, 1.08f), out _), "H2 right wall.");
+        Assert(map.TryObstacle(-1, new MapObstacle(ObstacleKind.Hurdle, new Vector2(5f, 9.2f), 0f, 1f), out _), "H2.");
+
+        var straightOpenPath = new List<Vector2> { map.Start, map.Goal };
+        bool ok = RunningCourse.WithHurdle(map, straightOpenPath, out var route, out var crossings, CharacterKind.Technyong);
+        Assert(ok && crossings.Count == 2, $"WithHurdle must connect 2 sequential hurdles, ok={ok}, crossings={crossings.Count}.");
+        for (int i = 0; i < crossings.Count; i++)
+        {
+            int li = crossings[i].LaunchWaypointIndex;
+            Assert(li >= 0 && li + 1 < route.Count, $"Crossing {i} LaunchWaypointIndex out of bounds: {li}.");
+            Assert(Vector2.Distance(route[li], crossings[i].Approach) < 1e-4f, $"Crossing {i} approach mismatch.");
+            Assert(Vector2.Distance(route[li + 1], crossings[i].Exit) < 1e-4f, $"Crossing {i} exit mismatch.");
+        }
+    }
+
+    static void TestModelLibraryLegacySyncAndPathSafety()
+    {
+        string root = Path.Combine(Application.persistentDataPath, "Technyong");
+        string backupDir = Path.Combine(Path.GetTempPath(), "Technyong_LegacySyncTest_" + Guid.NewGuid().ToString("N"));
+        bool hadRoot = Directory.Exists(root);
+        if (hadRoot) CopyDirectoryRecursive(root, backupDir);
+
+        try
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(root);
+
+            // 1) 경로 탈출 차단
+            bool blockedTraversal = false;
+            try { DataFiles.SafePathUnderRoot("../escape"); }
+            catch (InvalidDataException) { blockedTraversal = true; }
+            Assert(blockedTraversal, "SafePathUnderRoot must reject path traversal.");
+
+            // 2) 레거시 학습 모델이 있는 상태에서 설정 전용 프리셋 생성·삭제 시 레거시 학습 모델이 보존되어야 함
+            var legacyModel = MotorModel.CreatePreparedSnapshot(MotorTask.Walk, CharacterKind.Technyong);
+            DataFiles.Save(ModelLibrary.LegacyMotorFileName(MotorTask.Walk, CharacterKind.Technyong), legacyModel);
+            var setEntry = ModelLibrary.SaveMotorSettingsEntry("SetOnly", MotorTask.Walk, CharacterKind.Technyong,
+                MotorSettings.Recommended(MotorTask.Walk, CharacterKind.Technyong), new Vector2(5f, 8f), false, null, true, out _);
+            ModelLibrary.DeleteModelEntry(setEntry);
+            Assert(DataFiles.Exists(ModelLibrary.LegacyMotorFileName(MotorTask.Walk, CharacterKind.Technyong)),
+                "Deleting settings-only preset must not delete an unrelated legacy trained model.");
+
+            // 3) 학습 모델을 같은 이름의 설정 전용 프리셋으로 덮어쓰면 유령 레거시 항목이 부활하지 않아야 함
+            ModelLibrary.SaveMotorModel("SameName", MotorTask.Walk, CharacterKind.Technyong, legacyModel, true, out _);
+            ModelLibrary.SaveMotorSettingsEntry("SameName", MotorTask.Walk, CharacterKind.Technyong,
+                MotorSettings.Recommended(MotorTask.Walk, CharacterKind.Technyong), new Vector2(5f, 8f), false, null, true, out _);
+            var unified = ModelLibrary.ListUnifiedMotorEntries(MotorTask.Walk, CharacterKind.Technyong);
+            Assert(unified.Count == 1 && !unified[0].hasModel && !unified[0].isLegacy,
+                $"Overwriting model with settings must not resurrect a ghost legacy model (count={unified.Count}).");
+
+            // 4) 맵 출처(Navigation -> Course) 덮어쓰기 시 이전 출처 레거시 파일이 정리되어 유령 맵이 남지 않아야 함
+            var m1 = new ContinuousMap(10, 10);
+            var m2 = RunningCourse.CreateMap(0);
+            ModelLibrary.SaveMapEntry("SharedMap", MapOriginKind.Navigation, m1, true, out _);
+            ModelLibrary.SaveMapEntry("SharedMap", MapOriginKind.Course, m2, true, out _);
+            var maps = ModelLibrary.ListSavedMaps(includeLeaderboard: false);
+            Assert(maps.Count == 1 && maps[0].origin == MapOriginKind.Course,
+                $"Overwriting map across origins must not resurrect old origin legacy map (count={maps.Count}).");
+
+            // 5) NaN 완주 시간 리더보드 저장 거부
+            var badEntry = new LeaderboardEntry
+            {
+                character = CharacterKind.Technyong,
+                courseName = "Bad",
+                timeSeconds = float.NaN,
+                distance = 10f
+            };
+            Assert(!ModelLibrary.SaveLeaderboardEntry("NaNRun", badEntry, null, out _, out _),
+                "SaveLeaderboardEntry must reject NaN timeSeconds.");
+
+            // 6) 허들 포함 맵으로 캡처한 Q-learning 모델의 TryRoute가 InvalidDataException을 던지지 않아야 함
+            var hurdleMap = RunningCourse.CreateMap(0);
+            var qPol = LearningPolicy.Create(LearningMethod.QLearning, LearningSettings.Recommended(LearningMethod.QLearning),
+                RunningCourse.MapWithoutHurdles(hurdleMap), new System.Random(3));
+            var navModel = NavigationModel.Capture(qPol, LearningMethod.QLearning, hurdleMap, 120);
+            navModel.TryRoute(hurdleMap, out _, out _);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            if (hadRoot && Directory.Exists(backupDir))
+            {
+                CopyDirectoryRecursive(backupDir, root);
+                Directory.Delete(backupDir, true);
+            }
+        }
+    }
+
+    static void TestViewNanGuardAndHeadlessStage()
+    {
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+
+        // 1) Headless MotorStage의 Mark/Highlight/DrawRoute/Paint가 셰이더·라인렌더러 없이도 예외를 던지지 않아야 함
+        var course = RunningCourse.CreateMap(0);
+        var headlessStage = (MotorStage)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(MotorStage));
+        typeof(MotorStage).GetField("headless", flags).SetValue(headlessStage, true);
+        var paintMethod = typeof(MotorStage).GetMethod("Paint", flags);
+        Assert(paintMethod.Invoke(headlessStage, new object[] { Color.white, true }) == null,
+            "Headless MotorStage.Paint must return null without throwing.");
+        headlessStage.Mark(course.Start, false);
+        headlessStage.Highlight(course, 0);
+        headlessStage.DrawRoute(new List<Vector2> { course.Start, course.Goal });
+        headlessStage.Dispose();
+        headlessStage.Dispose(); // 멱등성 확인
+
+        // 2) NaN 속도 입력이 슬라이더를 오염시키지 않아야 함
+        GameObject host = null;
+        try
+        {
+            host = new GameObject("NanGuardTestHost");
+            var app = host.AddComponent<SimulationApp>();
+            typeof(SimulationApp).GetMethod("Start", flags).Invoke(app, null);
+            var view = (SimulationView)typeof(SimulationApp).GetField("view", flags).GetValue(app);
+
+            view.SetMotorSpeed(2f, syncInput: true);
+            view.SetMotorSpeed(float.NaN, syncInput: true);
+            Assert(DataFiles.Finite(view.MotorSpeed) && Mathf.Abs(view.MotorSpeed - 2f) < 1e-4f,
+                $"SetMotorSpeed(NaN) must be ignored, got {view.MotorSpeed}.");
+
+            view.SetSpeedInput(4f);
+            view.SetSpeedInput(float.NaN);
+            Assert(DataFiles.Finite(view.NavigationPreviewSpeed) && Mathf.Abs(view.NavigationPreviewSpeed - 4f) < 1e-4f,
+                $"SetSpeedInput(NaN) must be ignored, got {view.NavigationPreviewSpeed}.");
+        }
+        finally
+        {
+            if (host != null) UnityEngine.Object.DestroyImmediate(host);
+        }
+    }
+
+    static void TestDefensiveGuardsLowFixes()
+    {
+        // 1) QNetwork: batchSize <= 0 / NaN ArgMax / FormatSection 경계 방어
+        var net = new QNetwork(new System.Random(5));
+        float[] snap = (float[])net.Parameters.Clone();
+        var grad = new float[QNetwork.ParameterCount];
+        grad[0] = 1f;
+        net.ApplyGradient(grad, 0.01f, 0);
+        net.ApplyGradient(grad, 0.01f, -4);
+        Assert(ArraysEqual(net.Parameters, snap), "QNetwork.ApplyGradient must ignore batchSize <= 0.");
+
+        Assert(QNetwork.ArgMax(new[] { float.NaN, -1f, 0.5f }, 3) == 2,
+            "QNetwork.ArgMax must ignore NaN candidates.");
+        Assert(QNetwork.FormatSection(snap, snap.Length + 5, 10) == "",
+            "QNetwork.FormatSection must return empty string for out-of-range start.");
+
+        // 2) MotorRig.Facing: 영벡터/NaN 입력에도 예외·NaN 없이 회전 반환
+        var fZero = MotorRig.Facing(Vector2.zero);
+        var fNan = MotorRig.Facing(new Vector2(float.NaN, 1f));
+        Assert(DataFiles.Finite(fZero.w) && DataFiles.Finite(fNan.w), "MotorRig.Facing must handle zero/NaN safely.");
+
+        // 3) ContinuousMap 생성자 크기 범위 클램프
+        var clamped = new ContinuousMap(0, 99);
+        Assert(clamped.Width == ContinuousMap.MinSize && clamped.Depth == ContinuousMap.MaxSize,
+            $"ContinuousMap constructor must clamp size to [{ContinuousMap.MinSize},{ContinuousMap.MaxSize}].");
+
+        // 4) NavigationModel.Capture(null, ...) 명시적 ArgumentNullException
+        bool threw = false;
+        try { NavigationModel.Capture(null, LearningMethod.Dqn, clamped, 100); }
+        catch (ArgumentNullException) { threw = true; }
+        Assert(threw, "NavigationModel.Capture(null, ...) must throw ArgumentNullException.");
+
+        // 5) MotorOptimizer 빈/비정상 initial 배열 방어 및 MotorPolicy.FormatSection 경계 방어
+        var badSettings = MotorSettings.Recommended(MotorTask.Walk, CharacterKind.Technyong);
+        badSettings.initial = new float[0];
+        var opt = new MotorOptimizer(badSettings);
+        Assert(opt.Candidate().Length == MotorPolicy.Parameters,
+            "MotorOptimizer must fall back to valid parameter count when initial array is empty.");
+        Assert(MotorPolicy.FormatSection(new float[2], -1, 5) == "" &&
+               MotorPolicy.FormatSection(new float[2], 1, 10) == "0",
+            "MotorPolicy.FormatSection must clamp bounds safely.");
+
+        // 6) NavigationModel.HasValidSettings 비정상 enum 거부
+        var badNav = new NavigationModel
+        {
+            hasSettings = true,
+            savedSettings = new SimulationView.NavigationPreferences
+            {
+                version = 1,
+                learning = (LearningMethod)99,
+                search = SearchMethod.AStar,
+                values = new string[SimulationView.NavigationFields.Length]
+            }
+        };
+        Assert(!badNav.HasValidSettings(), "NavigationModel.HasValidSettings must reject invalid LearningMethod enum.");
     }
 
     static void CopyDirectoryRecursive(string sourceDir, string targetDir)

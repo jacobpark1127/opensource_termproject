@@ -492,15 +492,15 @@ public sealed partial class SimulationView
     {
         int idx = (int)Learning;
         var p = navPresets[idx];
-        if (float.TryParse(inputs["goal"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float g)) p.GoalReward = g;
-        if (float.TryParse(inputs["collision"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float c)) p.CollisionPenalty = c;
-        if (float.TryParse(inputs["move"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float m)) p.MoveReward = m;
+        if (float.TryParse(inputs["goal"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float g) && DataFiles.Finite(g)) p.GoalReward = g;
+        if (float.TryParse(inputs["collision"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float c) && DataFiles.Finite(c)) p.CollisionPenalty = c;
+        if (float.TryParse(inputs["move"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float m) && DataFiles.Finite(m)) p.MoveReward = m;
         if (int.TryParse(inputs["episodes"].text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ep)) p.Episodes = ep;
         if (int.TryParse(inputs["steps"].text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int st)) p.MaxSteps = st;
-        if (float.TryParse(inputs["rate"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float r)) p.LearningRate = r;
-        if (float.TryParse(inputs["epsilon"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float eps)) p.Epsilon = eps;
-        if (float.TryParse(inputs["minimum"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float mn)) p.MinEpsilon = mn;
-        if (float.TryParse(inputs["decay"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float dec)) p.EpsilonDecay = dec;
+        if (float.TryParse(inputs["rate"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float r) && DataFiles.Finite(r)) p.LearningRate = r;
+        if (float.TryParse(inputs["epsilon"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float eps) && DataFiles.Finite(eps)) p.Epsilon = eps;
+        if (float.TryParse(inputs["minimum"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float mn) && DataFiles.Finite(mn)) p.MinEpsilon = mn;
+        if (float.TryParse(inputs["decay"].text, NumberStyles.Float, CultureInfo.InvariantCulture, out float dec) && DataFiles.Finite(dec)) p.EpsilonDecay = dec;
     }
 
     void LoadNavPreset(LearningSettings p)
@@ -734,7 +734,7 @@ public sealed partial class SimulationView
         key == "speed" ? NavigationPreviewSpeed.ToString("0.##", CultureInfo.InvariantCulture) : inputs[key].text;
     public void SetSpeedInput(float speed)
     {
-        if (navSettingsSpeedSlider != null)
+        if (navSettingsSpeedSlider != null && DataFiles.Finite(speed))
         {
             navSettingsSpeedSlider.value = Mathf.Clamp(speed, .25f, 10f);
             UpdateNavPreviewSpeedLabel();
@@ -775,10 +775,10 @@ public sealed partial class SimulationView
         historyNext.interactable = next;
     }
 
-    public void Controls(bool aiMode, bool busy, bool ready)
+    public void Controls(bool aiMode, bool busy, bool ready, bool? hasNetwork = null)
     {
         aiResult.gameObject.SetActive(aiMode);
-        bool canShowWeights = aiMode && Learning != LearningMethod.QLearning;
+        bool canShowWeights = aiMode && (hasNetwork ?? Learning != LearningMethod.QLearning);
         showWeights.gameObject.SetActive(canShowWeights);
         if (!canShowWeights && weights.gameObject.activeSelf)
             ToggleWeights();
@@ -1150,7 +1150,8 @@ public sealed partial class SimulationView
                 {
                     app.ChooseCharacterAndOpenMenu(chosen);
                 }
-            });
+            },
+            onSelectionCancelled: () => characterSelectLocked = false);
         return fx;
     }
 

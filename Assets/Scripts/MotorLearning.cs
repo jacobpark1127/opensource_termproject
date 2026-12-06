@@ -177,10 +177,11 @@ public sealed class MotorPolicy
 
     public static string FormatSection(float[] values, int start, int count, string format = "G6")
     {
-        if (values == null || count <= 0) return "";
-        var sb = new StringBuilder(count * 9);
+        if (values == null || count <= 0 || start < 0 || start >= values.Length) return "";
+        int limit = Mathf.Min(count, values.Length - start);
+        var sb = new StringBuilder(limit * 9);
         var culture = CultureInfo.InvariantCulture;
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < limit; i++)
         {
             if (i > 0) sb.Append(", ");
             sb.Append(values[start + i].ToString(format, culture));
@@ -427,8 +428,10 @@ public sealed class MotorOptimizer
 
     public MotorOptimizer(MotorSettings settings)
     {
-        rate = settings.rate;
-        center = settings.initial != null ? (float[])settings.initial.Clone() : MotorPolicy.CreateRandomParameters();
+        rate = settings != null && DataFiles.Finite(settings.rate) && settings.rate > 0f ? settings.rate : .08f;
+        center = settings != null && DataFiles.ValidNumbers(settings.initial, MotorPolicy.Parameters, 10f)
+            ? (float[])settings.initial.Clone()
+            : MotorPolicy.CreateRandomParameters();
         initialCenter = (float[])center.Clone();
         bestCenter = (float[])center.Clone();
         noise = new float[center.Length];

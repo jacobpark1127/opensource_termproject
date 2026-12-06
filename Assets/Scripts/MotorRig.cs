@@ -33,11 +33,15 @@ public sealed class MotorRig : IDisposable
 
     public void ApplyRecordedPose(List<Pose> frames, int offset)
     {
+        if (frames == null || offset < 0 || offset + bodies.Count > frames.Count) return;
         for (int i = 0; i < bodies.Count; i++)
         {
             var pose = frames[offset + i];
             bodies[i].transform.SetPositionAndRotation(pose.position, pose.rotation);
+            bodies[i].position = pose.position;
+            bodies[i].rotation = pose.rotation;
         }
+        Physics.SyncTransforms();
     }
 
     public static string LayoutFor(CharacterKind character) =>
@@ -265,6 +269,7 @@ public sealed class MotorRig : IDisposable
             body.angularVelocity = Vector3.zero;
             body.WakeUp();
         }
+        Effort = 0f;
         for (int i = 0; i < JointCount; i++)
         {
             var drive = joints[i].spring;
@@ -274,8 +279,12 @@ public sealed class MotorRig : IDisposable
         }
     }
 
-    public static Quaternion Facing(Vector2 heading) =>
-        Quaternion.LookRotation(new Vector3(heading.x, 0, heading.y), Vector3.up);
+    public static Quaternion Facing(Vector2 heading)
+    {
+        if (!DataFiles.Finite(heading.x) || !DataFiles.Finite(heading.y) || heading.sqrMagnitude < 1e-8f)
+            return Quaternion.identity;
+        return Quaternion.LookRotation(new Vector3(heading.x, 0, heading.y), Vector3.up);
+    }
 
     public bool FootGrounded(int index, MotorStage stage)
     {
@@ -334,10 +343,10 @@ public sealed class MotorRig : IDisposable
     public void Dispose()
     {
         foreach (var mesh in meshes)
-            if (mesh != null) UnityEngine.Object.Destroy(mesh);
+            DataFiles.SafeDestroy(mesh);
         meshes.Clear();
         foreach (var mat in ownedMaterials)
-            if (mat != null) UnityEngine.Object.Destroy(mat);
+            DataFiles.SafeDestroy(mat);
         ownedMaterials.Clear();
     }
 }

@@ -21,7 +21,12 @@ public sealed partial class SimulationApp
         get
         {
             if (!string.IsNullOrEmpty(selectedNavigationModelName)) return selectedNavigationModelName;
-            if (latestNavigation != null) return $"최근 학습 ({SimulationView.LearningNames[(int)latestNavigation.method]})";
+            if (latestNavigation != null)
+            {
+                int m = (int)latestNavigation.method;
+                string mName = m >= 0 && m < SimulationView.LearningNames.Length ? SimulationView.LearningNames[m] : "AI";
+                return $"최근 학습 ({mName})";
+            }
             var saved = ModelLibrary.ListNavigationModels();
             return saved.Count > 0 ? saved[0].name : "없음";
         }
@@ -132,10 +137,20 @@ public sealed partial class SimulationApp
         CurrentCharacter = kind;
         if (changed)
         {
-            // 길찾기 물리 걷기가 실행 중이었다면 안전하게 중지하고 새 모델로 전환한다.
-            if (running != null && motor.Active) Stop();
+            // 길찾기 물리 걷기가 실행 중이거나 완료 상태로 열려 있었다면 안전하게 닫고 길찾기 월드를 복원한다.
+            if (motor != null && motor.Active && motor.IsExternalNavigation)
+            {
+                if (running != null) StopInternal(rememberModel: false);
+                motor.Close();
+                if (cameraEnabled && world != null) world.gameObject.SetActive(true);
+            }
+            else if (running != null && motor != null && motor.Active)
+            {
+                StopInternal(rememberModel: false);
+            }
             world?.SetCharacterKind(kind);
-            if (motor.Active) motor.ApplyCharacterKind(kind);
+            if (motor != null && motor.Active && !motor.IsExternalNavigation)
+                motor.ApplyCharacterKind(kind);
         }
         view?.RefreshCharacterBadge(kind);
         view?.RefreshSelectedModelLabels();
@@ -149,7 +164,7 @@ public sealed partial class SimulationApp
 
     void ReturnToHub(int hubIndex)
     {
-        Stop();
+        StopInternal(rememberModel: false);
         motor.Close();
         editing = cameraEnabled = false;
         world.gameObject.SetActive(false);
@@ -298,14 +313,18 @@ public sealed partial class SimulationApp
                 activeModel = NavigationModel.Capture(policy, policy.Method, Map, learningSettings.MaxSteps,
                     legacyAngles, legacyCardinalOnly);
             }
-            else if (latestNavigation != null && latestNavigation.method == view.Learning && latestNavigation.HasTrainedPolicy())
+            else if (latestNavigation != null && latestNavigation.method == view.Learning &&
+                     latestNavigation.HasTrainedPolicy() && latestNavigation.MatchesMapKey(Map))
             {
                 activeModel = latestNavigation;
             }
 
             ModelLibrary.SaveNavigationSettingsEntry(rawName, prefs, activeModel, Map, overwrite, out string finalName);
             if (activeModel != null)
+            {
+                latestNavigation = activeModel;
                 selectedNavigationModelName = finalName;
+            }
             message = $"'{finalName}' 길찾기 설정을 통합 저장소에 저장했습니다.";
             view.SettingsStatus(message);
             view.RefreshSelectedModelLabels();
@@ -346,27 +365,34 @@ public sealed partial class SimulationApp
         try
         {
             model = latestNavigation;
+            string loadedName = selectedNavigationModelName;
             if (model == null)
             {
                 var saved = ModelLibrary.ListNavigationModels();
                 if (saved.Count > 0)
                 {
                     model = ModelLibrary.LoadNavigationModel(saved[0]);
-                    latestNavigation = model;
-                    selectedNavigationModelName = saved[0].name;
+                    loadedName = saved[0].name;
                 }
                 else
                 {
                     model = DataFiles.Load<NavigationModel>("navigation-model");
-                    latestNavigation = model;
+                    loadedName = null;
                 }
             }
             model.Validate();
+            latestNavigation = model;
+            selectedNavigationModelName = loadedName;
             message = "";
             return true;
         }
         catch (Exception ex)
         {
+            if (latestNavigation != null)
+            {
+                try { latestNavigation.Validate(); }
+                catch { latestNavigation = null; selectedNavigationModelName = null; }
+            }
             model = null;
             message = "사용할 학습한 AI 길찾기 모델이 없습니다. " + ex.Message;
             return false;
@@ -450,7 +476,10 @@ public sealed partial class SimulationApp
             {
                 var prefs = bundle.savedSettings;
                 prefs.usesLearning = true;
-                view.RestoreNavigationSettings(prefs);
+                if (bundle.HasTrainedPolicy())
+                    prefs.learning = bundle.method;
+                if (!view.RestoreNavigationSettings(prefs))
+                    view.UseLearningMethod(bundle.method);
             }
             else
             {
@@ -463,10 +492,10 @@ public sealed partial class SimulationApp
                 latestNavigation = bundle;
                 selectedNavigationModelName = entry.name;
                 view.SetNavDemoSource(MotorSource.Learned);
+                ClearPolicy();
                 try
                 {
                     var restoredPolicy = bundle.CreatePolicy(Map);
-                    ClearPolicy();
                     policy = restoredPolicy;
                     policyMethod = policy.Method;
                     learningSettings = new LearningSettings { MaxSteps = bundle.maxSteps };
@@ -477,7 +506,7 @@ public sealed partial class SimulationApp
                 }
                 catch
                 {
-                    // 다른 맵 Q-learning 등 즉시 CreatePolicy가 불가해도 모델과 설정은 연결 유지
+                    // 다른 맵 Q-learning 등 즉시 CreatePolicy가 불가해도 모델과 설정은 연결 유지(이전 세션 정책은 이미 정리됨)
                 }
                 message = $"'{entry.name}' ({SimulationView.LearningNames[(int)bundle.method]})의 {mapInfo}모델·설정을 불러왔습니다. '시연 실행'으로 바로 확인할 수 있습니다.";
             }
@@ -559,12 +588,20 @@ public sealed partial class SimulationApp
     {
         if (entry == null) return "불러올 기록이 없습니다.";
         // 진행 중인 길찾기·물리 시뮬레이션을 결과 모달 없이 안전하게 중지해 Idle 상태로 정리한 뒤 적용한다.
-        Stop();
-        if (motor != null) motor.StopSilently();
+        StopInternal(rememberModel: false);
+        if (motor != null && motor.Active && motor.IsExternalNavigation)
+        {
+            motor.Close();
+            if (world != null) world.gameObject.SetActive(true);
+        }
+        else if (motor != null)
+        {
+            motor.StopSilently();
+        }
         var snap = ModelLibrary.LoadLeaderboardSnapshot(entry.id);
 
         // 1) 걷기 학습 화면 열려 있음
-        if (motor.Active && !motor.IsCourseMode && motor.CurrentTask == MotorTask.Walk)
+        if (motor.Active && !motor.IsCourseMode && !motor.IsExternalNavigation && motor.CurrentTask == MotorTask.Walk)
         {
             if (CurrentCharacter != entry.character) SetCharacterKind(entry.character);
             if (snap != null && snap.hasWalkSettings && snap.walkSettings != null)
@@ -588,7 +625,7 @@ public sealed partial class SimulationApp
         }
 
         // 2) 점프 학습 화면 열려 있음
-        if (motor.Active && !motor.IsCourseMode && motor.CurrentTask == MotorTask.Jump)
+        if (motor.Active && !motor.IsCourseMode && !motor.IsExternalNavigation && motor.CurrentTask == MotorTask.Jump)
         {
             if (CurrentCharacter != entry.character) SetCharacterKind(entry.character);
             if (snap != null && snap.hasJumpSettings && snap.jumpSettings != null)
@@ -678,7 +715,8 @@ public sealed partial class SimulationApp
         }
         else view.SetCourseJumpSource(MotorSource.Prepared);
 
-        if (entry.navMode == CourseNavMode.LearnedAi && snap != null && snap.hasNavModel && snap.navModel != null)
+        if (entry.navMode == CourseNavMode.LearnedAi && snap != null && snap.hasNavModel &&
+            snap.navModel != null && snap.navModel.HasTrainedPolicy())
         {
             latestNavigation = snap.navModel;
             selectedNavigationModelName = $"{entry.recordName} (길찾기)";

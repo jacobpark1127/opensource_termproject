@@ -97,10 +97,10 @@ public sealed class ContinuousMap
 
     public ContinuousMap(int width = 8, int depth = 8)
     {
-        Width = width;
-        Depth = depth;
+        Width = Mathf.Clamp(width, MinSize, MaxSize);
+        Depth = Mathf.Clamp(depth, MinSize, MaxSize);
         Start = new Vector2(.85f, .85f);
-        Goal = new Vector2(width - .85f, depth - .85f);
+        Goal = new Vector2(Width - .85f, Depth - .85f);
     }
 
     public static Vector3 World(Vector2 p, float height = 0f) => new Vector3(p.x, height, p.y);
@@ -136,6 +136,18 @@ public sealed class ContinuousMap
 
     public bool TryObstacle(int index, MapObstacle obstacle, out string error)
     {
+        if (!DataFiles.Finite(obstacle.Scale) || obstacle.Scale <= 0f ||
+            !DataFiles.Finite(obstacle.Yaw) ||
+            !DataFiles.Finite(obstacle.Position.x) || !DataFiles.Finite(obstacle.Position.y))
+        {
+            error = "장애물의 위치 또는 크기 값이 올바르지 않습니다.";
+            return false;
+        }
+        if (index >= obstacles.Count)
+        {
+            error = "선택한 장애물 인덱스가 범위를 벗어났습니다.";
+            return false;
+        }
         if (index < 0 && obstacles.Count >= MaxObstacles)
         {
             error = $"장애물은 최대 {MaxObstacles}개입니다.";
@@ -159,7 +171,10 @@ public sealed class ContinuousMap
         return true;
     }
 
-    public void RemoveObstacle(int index) => obstacles.RemoveAt(index);
+    public void RemoveObstacle(int index)
+    {
+        if (index >= 0 && index < obstacles.Count) obstacles.RemoveAt(index);
+    }
 
     public bool RestoreEndpoints(Vector2 start, Vector2 goal)
     {
@@ -218,10 +233,22 @@ public sealed class ContinuousMap
         float projection = Vector2.Dot(delta, direction);
         float perpendicular = delta.sqrMagnitude - projection * projection;
         float radiusSquared = GoalRadius * GoalRadius;
-        float toGoal = perpendicular <= radiusSquared
-            ? projection - Mathf.Sqrt(Mathf.Max(0f, radiusSquared - perpendicular)) : float.PositiveInfinity;
-        bool entersGoal = toGoal >= 0f && toGoal <= StepLength;
-        next = from + direction * (entersGoal ? Mathf.Min(StepLength, toGoal + .0001f) : StepLength);
+        bool entersGoal = false;
+        float travel = StepLength;
+        if (perpendicular <= radiusSquared)
+        {
+            float halfChord = Mathf.Sqrt(Mathf.Max(0f, radiusSquared - perpendicular));
+            float enter = projection - halfChord;
+            float exit = projection + halfChord;
+            if (exit >= 0f && enter <= StepLength)
+            {
+                entersGoal = true;
+                travel = enter > 0f
+                    ? Mathf.Min(StepLength, enter + .0001f)
+                    : Mathf.Min(StepLength, Mathf.Max(.0001f, Mathf.Min(exit, Mathf.Max(0f, projection))));
+            }
+        }
+        next = from + direction * travel;
         if (!SegmentClear(from, next))
         {
             next = from;

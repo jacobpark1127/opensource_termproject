@@ -16,6 +16,8 @@ public sealed class MotorStage : IDisposable
     readonly HashSet<Collider> hurdles = new HashSet<Collider>();
     readonly List<BoxCollider> pickableObstacles = new List<BoxCollider>();
     readonly LineRenderer selectionLine;
+    LineRenderer routeLine;
+    bool disposed;
     HashSet<Collider> previous = new HashSet<Collider>(), current = new HashSet<Collider>();
     public PhysicsScene Physics { get; }
     public MotorRig Rig { get; }
@@ -30,8 +32,15 @@ public sealed class MotorStage : IDisposable
     public MotorStage(CharacterKind character, GameObject technyongPrefab, Shader unlit, int width, int depth, Rect viewport, bool headless = false)
     {
         this.headless = headless;
-        this.unlit = headless ? null : (unlit != null ? unlit : Shader.Find("Universal Render Pipeline/Unlit"));
         lit = headless ? null : TechnyongCharacter.ResolveLitShader();
+        this.unlit = headless ? null : (unlit != null ? unlit : Shader.Find("Universal Render Pipeline/Unlit"));
+        if (!headless)
+        {
+            if (this.unlit == null)
+                this.unlit = lit ?? Shader.Find("Sprites/Default") ?? Shader.Find("Unlit/Color");
+            if (lit == null)
+                lit = this.unlit;
+        }
         scene = SceneManager.CreateScene((headless ? "Motor BG " : "Motor Physics ") + Guid.NewGuid().ToString("N"),
             new CreateSceneParameters(LocalPhysicsMode.Physics3D));
         Physics = scene.GetPhysicsScene();
@@ -78,7 +87,9 @@ public sealed class MotorStage : IDisposable
 
     Material Paint(Color color, bool isUnlit = false)
     {
-        var material = new Material(isUnlit || lit == null ? unlit : lit) { color = color };
+        if (headless) return null;
+        var shader = (isUnlit || lit == null) ? (unlit != null ? unlit : lit) : lit;
+        var material = new Material(shader) { color = color };
         materials.Add(material);
         return material;
     }
@@ -119,6 +130,7 @@ public sealed class MotorStage : IDisposable
 
     public void Mark(Vector2 point, bool goal)
     {
+        if (headless) return;
         var marker = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
         marker.name = goal ? "Goal" : "Start";
         marker.transform.SetParent(root.transform, false);
@@ -168,6 +180,7 @@ public sealed class MotorStage : IDisposable
 
     public void Highlight(ContinuousMap map, int selected)
     {
+        if (selectionLine == null || map == null) return;
         selectionLine.positionCount = selected < 0 || selected >= map.Obstacles.Count ? 0 : 5;
         if (selectionLine.positionCount == 0) return;
         int[] order = { 0, 1, 3, 2, 0 };
@@ -199,12 +212,16 @@ public sealed class MotorStage : IDisposable
 
     public void DrawRoute(IReadOnlyList<Vector2> route)
     {
-        var line = new GameObject("Planned route", typeof(LineRenderer)).GetComponent<LineRenderer>();
-        line.transform.SetParent(root.transform, false);
-        line.sharedMaterial = Paint(new Color(1f, .40f, .65f), true);
-        line.startWidth = line.endWidth = .05f;
-        line.positionCount = route.Count;
-        for (int i = 0; i < route.Count; i++) line.SetPosition(i, ContinuousMap.World(route[i], .04f));
+        if (headless || route == null || route.Count == 0) return;
+        if (routeLine == null)
+        {
+            routeLine = new GameObject("Planned route", typeof(LineRenderer)).GetComponent<LineRenderer>();
+            routeLine.transform.SetParent(root.transform, false);
+            routeLine.sharedMaterial = Paint(new Color(1f, .40f, .65f), true);
+            routeLine.startWidth = routeLine.endWidth = .05f;
+        }
+        routeLine.positionCount = route.Count;
+        for (int i = 0; i < route.Count; i++) routeLine.SetPosition(i, ContinuousMap.World(route[i], .04f));
     }
 
     public void Reset(Vector2 start, Vector2 direction)
@@ -236,10 +253,17 @@ public sealed class MotorStage : IDisposable
 
     public void Dispose()
     {
+        if (disposed) return;
+        disposed = true;
         Rig?.Dispose();
         if (root != null) root.SetActive(false);
         if (scene.isLoaded && SceneManager.loadedSceneCount > 1) SceneManager.UnloadSceneAsync(scene);
-        foreach (var material in materials) UnityEngine.Object.Destroy(material);
-        UnityEngine.Object.Destroy(traction);
+        if (materials != null)
+        {
+            foreach (var material in materials)
+                DataFiles.SafeDestroy(material);
+            materials.Clear();
+        }
+        DataFiles.SafeDestroy(traction);
     }
 }

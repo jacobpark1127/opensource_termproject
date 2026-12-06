@@ -43,16 +43,49 @@ public static class UiKit
     public static readonly Color HelpHover = Accent;
 
     static Sprite panelSprite, pillSprite, borderSprite, glowBorderSprite, pillBorderSprite, circleSprite, trophySprite, fullscreenEnterSprite, fullscreenExitSprite;
+    static bool cleanupRegistered;
 
-    public static Sprite PanelSprite => panelSprite != null ? panelSprite : (panelSprite = CreateRoundedSprite(64, 7, 0f, false));
-    public static Sprite PillSprite => pillSprite != null ? pillSprite : (pillSprite = CreateRoundedSprite(64, 9, 0f, false));
-    public static Sprite BorderSprite => borderSprite != null ? borderSprite : (borderSprite = CreateRoundedSprite(64, 7, 1.25f, true));
-    public static Sprite GlowBorderSprite => glowBorderSprite != null ? glowBorderSprite : (glowBorderSprite = CreateRoundedSprite(64, 7, 2.6f, true));
-    public static Sprite PillBorderSprite => pillBorderSprite != null ? pillBorderSprite : (pillBorderSprite = CreateRoundedSprite(64, 9, 1.25f, true));
-    public static Sprite CircleSprite => circleSprite != null ? circleSprite : (circleSprite = CreateCircleSprite(64));
-    public static Sprite TrophySprite => trophySprite != null ? trophySprite : (trophySprite = CreateTrophySprite(64));
-    public static Sprite FullscreenEnterSprite => fullscreenEnterSprite != null ? fullscreenEnterSprite : (fullscreenEnterSprite = CreateFullscreenSprite(64, expand: true));
-    public static Sprite FullscreenExitSprite => fullscreenExitSprite != null ? fullscreenExitSprite : (fullscreenExitSprite = CreateFullscreenSprite(64, expand: false));
+    static void EnsureCleanupRegistered()
+    {
+        if (cleanupRegistered) return;
+        cleanupRegistered = true;
+        Application.quitting += DisposeCachedSprites;
+#if UNITY_EDITOR
+        UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += DisposeCachedSprites;
+#endif
+    }
+
+    static void DestroySpriteWithTexture(ref Sprite sprite)
+    {
+        if (sprite == null) return;
+        var tex = sprite.texture;
+        DataFiles.SafeDestroy(sprite);
+        DataFiles.SafeDestroy(tex);
+        sprite = null;
+    }
+
+    public static void DisposeCachedSprites()
+    {
+        DestroySpriteWithTexture(ref panelSprite);
+        DestroySpriteWithTexture(ref pillSprite);
+        DestroySpriteWithTexture(ref borderSprite);
+        DestroySpriteWithTexture(ref glowBorderSprite);
+        DestroySpriteWithTexture(ref pillBorderSprite);
+        DestroySpriteWithTexture(ref circleSprite);
+        DestroySpriteWithTexture(ref trophySprite);
+        DestroySpriteWithTexture(ref fullscreenEnterSprite);
+        DestroySpriteWithTexture(ref fullscreenExitSprite);
+    }
+
+    public static Sprite PanelSprite { get { EnsureCleanupRegistered(); return panelSprite != null ? panelSprite : (panelSprite = CreateRoundedSprite(64, 7, 0f, false)); } }
+    public static Sprite PillSprite { get { EnsureCleanupRegistered(); return pillSprite != null ? pillSprite : (pillSprite = CreateRoundedSprite(64, 9, 0f, false)); } }
+    public static Sprite BorderSprite { get { EnsureCleanupRegistered(); return borderSprite != null ? borderSprite : (borderSprite = CreateRoundedSprite(64, 7, 1.25f, true)); } }
+    public static Sprite GlowBorderSprite { get { EnsureCleanupRegistered(); return glowBorderSprite != null ? glowBorderSprite : (glowBorderSprite = CreateRoundedSprite(64, 7, 2.6f, true)); } }
+    public static Sprite PillBorderSprite { get { EnsureCleanupRegistered(); return pillBorderSprite != null ? pillBorderSprite : (pillBorderSprite = CreateRoundedSprite(64, 9, 1.25f, true)); } }
+    public static Sprite CircleSprite { get { EnsureCleanupRegistered(); return circleSprite != null ? circleSprite : (circleSprite = CreateCircleSprite(64)); } }
+    public static Sprite TrophySprite { get { EnsureCleanupRegistered(); return trophySprite != null ? trophySprite : (trophySprite = CreateTrophySprite(64)); } }
+    public static Sprite FullscreenEnterSprite { get { EnsureCleanupRegistered(); return fullscreenEnterSprite != null ? fullscreenEnterSprite : (fullscreenEnterSprite = CreateFullscreenSprite(64, expand: true)); } }
+    public static Sprite FullscreenExitSprite { get { EnsureCleanupRegistered(); return fullscreenExitSprite != null ? fullscreenExitSprite : (fullscreenExitSprite = CreateFullscreenSprite(64, expand: false)); } }
 
     static Sprite CreateRoundedSprite(int size, int radius, float thickness, bool hollow)
     {

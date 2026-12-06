@@ -49,7 +49,7 @@ public sealed class DqnTrainer : LearningPolicy
     {
         var item = new Transition
         {
-            State = state.Features, Action = action.Choice, Next = next.Features, Reward = reward, Terminal = terminal
+            State = state.Features, Action = action.Choice, Next = next.Features, Reward = reward, Terminal = reached
         };
         replay[cursor] = item;
         cursor = (cursor + 1) % replay.Length;
@@ -96,6 +96,23 @@ public sealed class DqnTrainer : LearningPolicy
         Network.ApplyGradient(gradient, lr, BatchSize);
         for (int p = 0; p < QNetwork.ParameterCount; p++)
             target.Parameters[p] += PolyakTau * (Network.Parameters[p] - target.Parameters[p]);
+    }
+
+    public override object CaptureCheckpoint() =>
+        new[] { (float[])Network.Parameters.Clone(), (float[])target.Parameters.Clone() };
+
+    public override void RestoreCheckpoint(object checkpoint)
+    {
+        if (checkpoint is float[][] pair && pair.Length >= 2)
+        {
+            Network.SetParameters(pair[0]);
+            target.SetParameters(pair[1]);
+        }
+        else if (checkpoint is float[] weights)
+        {
+            Network.SetParameters(weights);
+            target.SetParameters(weights);
+        }
     }
 
     public override void EndEpisode()

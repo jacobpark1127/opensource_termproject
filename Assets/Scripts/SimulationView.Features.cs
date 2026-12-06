@@ -909,7 +909,9 @@ public sealed partial class SimulationView
 
         float rate = summary.CompletedEpisodes > 0 ? (summary.SuccessEpisodes * 100f / summary.CompletedEpisodes) : 0f;
         string epLine = summary.EarlyStopped
-            ? $"조기 종료 · {summary.CompletedEpisodes} / {summary.TargetEpisodes}회 수렴" +
+            ? (summary.TargetEpisodes > 0
+                ? $"조기 종료 · {summary.CompletedEpisodes} / {summary.TargetEpisodes}회 수렴"
+                : $"조기 종료 · {summary.CompletedEpisodes}회 수렴") +
               (string.IsNullOrEmpty(summary.EarlyStopReason) ? "" : $" ({summary.EarlyStopReason})")
             : summary.TargetEpisodes > 0
                 ? $"총 완료 에피소드: {summary.CompletedEpisodes} / {summary.TargetEpisodes}회"
@@ -1278,6 +1280,10 @@ public sealed partial class SimulationView
         HideTrainingResultModal();
         HideNavigationResultModal();
         if (nameInputModal != null) nameInputModal.gameObject.SetActive(false);
+        nameModalSubmit = null;
+        if (modal != null) modal.gameObject.SetActive(false);
+        modalAccept = null;
+        modalSecondary = null;
         if (modelListModal != null) modelListModal.gameObject.SetActive(false);
         if (dataResetModal != null) dataResetModal.gameObject.SetActive(false);
         characterSelectOverlayMode = false;
@@ -1310,6 +1316,8 @@ public sealed partial class SimulationView
         {
             leaderboardOpen = false;
             leaderboardWindow.gameObject.SetActive(false);
+            if (trophyButton != null)
+                UiKit.StyleButton(trophyButton, false, customBase: UiKit.HudGlass);
         }
 
         bool hasSide = active == settings || active == run || active == motorPanel;
@@ -1404,6 +1412,21 @@ public sealed partial class SimulationView
         if (courseJumpPickBtn != null) courseJumpPickBtn.interactable = !busy;
         if (courseNavPickBtn != null) courseNavPickBtn.interactable = !busy;
         if (pickGoal != null) pickGoal.interactable = !busy;
+        if (busy && PickingWalkingGoal)
+        {
+            PickingWalkingGoal = false;
+            if (pickGoal != null) Caption(pickGoal, "맵에서 걷기 목적지 선택");
+            UpdateControlsGuide(motorPanel != null && motorPanel.gameObject.activeSelf, false);
+        }
+        if (motorInitialization != null)
+            foreach (var b in motorInitialization) if (b != null) b.interactable = !busy;
+        if (motorCourseEditor != null)
+        {
+            foreach (var b in motorCourseEditor.GetComponentsInChildren<Button>(true))
+                if (b != null) b.interactable = !busy;
+            foreach (var f in motorCourseEditor.GetComponentsInChildren<InputField>(true))
+                if (f != null) f.interactable = !busy;
+        }
         if (courseQuickPresetBtns != null)
             foreach (var b in courseQuickPresetBtns) if (b != null) b.interactable = !busy;
         if (motorSources != null)
@@ -1453,13 +1476,14 @@ public sealed partial class SimulationView
     void SyncMotorSliderFromInput(string raw)
     {
         if (syncingMotorSpeed || motorSpeed == null) return;
-        if (!float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed)) return;
+        if (!float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) || !DataFiles.Finite(parsed)) return;
         if (parsed < .25f || parsed > 8f) return;
         SetMotorSpeed(parsed, syncInput: false);
     }
 
     public void SetMotorSpeed(float value, bool syncInput = false)
     {
+        if (!DataFiles.Finite(value)) return;
         float clamped = Mathf.Clamp(value, .25f, 8f);
         syncingMotorSpeed = true;
         try
@@ -1519,6 +1543,7 @@ public sealed partial class SimulationView
         Set("walkZ", point.y);
         PickingWalkingGoal = false;
         Caption(pickGoal, "맵에서 걷기 목적지 선택");
+        UpdateControlsGuide(motorPanel != null && motorPanel.gameObject.activeSelf, false);
     }
 
     public void SetCourseDimensions(int width, int depth)
@@ -1716,7 +1741,7 @@ public sealed partial class SimulationView
         public string parameters;
     }
 
-    static readonly string[] NavigationFields =
+    public static readonly string[] NavigationFields =
         { "goal", "collision", "move", "episodes", "steps", "rate", "epsilon", "minimum", "decay", "speed" };
     Button[] navigationDrive;
     Button navSaveSettingsBtn, navRecommendBtn;
@@ -1809,7 +1834,7 @@ public sealed partial class SimulationView
             string key = NavigationFields[i];
             if (key == "speed")
             {
-                if (float.TryParse(data.values[i], NumberStyles.Float, Format, out float sp))
+                if (float.TryParse(data.values[i], NumberStyles.Float, Format, out float sp) && DataFiles.Finite(sp))
                     SetSpeedInput(sp);
             }
             else if (inputs.ContainsKey(key))
@@ -1834,7 +1859,8 @@ public sealed partial class SimulationView
                     bool allOk = true;
                     for (int i = 0; i < parts.Length; i++)
                     {
-                        if (!float.TryParse(parts[i], NumberStyles.Float, Format, out parsed[i]))
+                        if (!float.TryParse(parts[i], NumberStyles.Float, Format, out parsed[i]) ||
+                            !DataFiles.Finite(parsed[i]) || Mathf.Abs(parsed[i]) > 10f)
                         {
                             allOk = false;
                             break;

@@ -138,11 +138,15 @@ public sealed partial class SimulationView
                         {
                             if (motor.SaveLastTrainedModelNamed(clean, overwrite: true, out string msg, out _))
                                 onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
                         },
                         onSecondary: () =>
                         {
                             if (motor.SaveLastTrainedModelNamed(clean, overwrite: false, out string msg, out _))
                                 onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
                         });
                     return true;
                 }
@@ -184,11 +188,15 @@ public sealed partial class SimulationView
                         {
                             if (app.SaveNavigationNamed(clean, overwrite: true, out string msg))
                                 onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
                         },
                         onSecondary: () =>
                         {
                             if (app.SaveNavigationNamed(clean, overwrite: false, out string msg))
                                 onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
                         });
                     return true;
                 }
@@ -231,11 +239,15 @@ public sealed partial class SimulationView
                         {
                             if (motor.SaveMotorSettingsNamed(kind, clean, overwrite: true, out string msg))
                                 onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
                         },
                         onSecondary: () =>
                         {
                             if (motor.SaveMotorSettingsNamed(kind, clean, overwrite: false, out string msg))
                                 onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
                         });
                     return true;
                 }
@@ -277,11 +289,15 @@ public sealed partial class SimulationView
                         {
                             if (app.SaveNavigationSettingsNamed(clean, overwrite: true, out string msg))
                                 onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
                         },
                         onSecondary: () =>
                         {
                             if (app.SaveNavigationSettingsNamed(clean, overwrite: false, out string msg))
                                 onSaved?.Invoke(msg);
+                            else
+                                Confirm(msg, "확인", "닫기", null);
                         });
                     return true;
                 }
@@ -432,8 +448,16 @@ public sealed partial class SimulationView
                         "덮어쓰기",
                         "새 이름으로 저장 (자동 번호)",
                         "취소",
-                        onPrimary: () => runSave(true),
-                        onSecondary: () => runSave(false));
+                        onPrimary: () =>
+                        {
+                            string e = runSave(true);
+                            if (!string.IsNullOrEmpty(e)) Confirm(e, "확인", "닫기", null);
+                        },
+                        onSecondary: () =>
+                        {
+                            string e = runSave(false);
+                            if (!string.IsNullOrEmpty(e)) Confirm(e, "확인", "닫기", null);
+                        });
                     return true;
                 }
                 string err = runSave(false);
@@ -553,7 +577,7 @@ public sealed partial class SimulationView
                 onDelete: entry =>
                 {
                     ModelLibrary.DeleteModelEntry(entry);
-                    motor.OnSavedModelDeleted(kind, app.CurrentCharacter, entry.name);
+                    motor.OnSavedModelDeleted(kind, targetChar, entry.name);
                     if (entry.kind == SavedEntryKind.Leaderboard) RefreshLeaderboardWindow();
                     modelListStatus.text = $"'{entry.name}' 항목을 삭제했습니다.";
                     modelListStatus.color = muted;
@@ -697,11 +721,14 @@ public sealed partial class SimulationView
                     : $"{captured.summary}  ·  {captured.savedAt}";
                 Label(selectRect, sub, 11, 0, muted, TextAnchor.UpperLeft, lineSpacing: 1.2f);
 
-                var delBtn = MakeButton(row, "삭제", () => onDelete(captured), false, 38, fontSizeOverride: 12);
-                UiKit.StyleButton(delBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
-                var delLe = delBtn.GetComponent<LayoutElement>();
-                delLe.minWidth = delLe.preferredWidth = 56f;
-                delLe.flexibleWidth = 0f;
+                if (captured.kind != SavedEntryKind.Leaderboard)
+                {
+                    var delBtn = MakeButton(row, "삭제", () => onDelete(captured), false, 38, fontSizeOverride: 12);
+                    UiKit.StyleButton(delBtn, false, customBase: new Color(.36f, .16f, .18f, 1f));
+                    var delLe = delBtn.GetComponent<LayoutElement>();
+                    delLe.minWidth = delLe.preferredWidth = 56f;
+                    delLe.flexibleWidth = 0f;
+                }
             }
         }
 

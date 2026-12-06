@@ -101,6 +101,12 @@ public abstract class LearningPolicy
     public float Epsilon { get; protected set; }
     public abstract LearningMethod Method { get; }
     public virtual QNetwork Network => null;
+    public virtual object CaptureCheckpoint() => Network != null ? (float[])Network.Parameters.Clone() : null;
+    public virtual void RestoreCheckpoint(object checkpoint)
+    {
+        if (Network != null && checkpoint is float[] weights)
+            Network.SetParameters(weights);
+    }
     public abstract Steering Choose(PolicyState state, bool explore);
     public abstract void Observe(PolicyState state, Steering action, float reward, PolicyState next, bool terminal, bool reached = false);
     public virtual void EndEpisode() => Epsilon = Mathf.Max(Settings.MinEpsilon, Epsilon * Settings.EpsilonDecay);
@@ -164,6 +170,13 @@ sealed class TabularPolicy : LearningPolicy
             Array.Copy(weights, i * ContinuousMap.ActionCount, values[i], 0, ContinuousMap.ActionCount);
     }
 
+    public override object CaptureCheckpoint() => Export();
+
+    public override void RestoreCheckpoint(object checkpoint)
+    {
+        if (checkpoint is float[] weights) Import(weights);
+    }
+
     public override Steering Choose(PolicyState state, bool explore)
     {
         int action = explore && Random.NextDouble() < Epsilon
@@ -175,18 +188,19 @@ sealed class TabularPolicy : LearningPolicy
     {
         if (terminal && reached) epReached = true;
         int visit = ++visits[state.FineBin][action.Choice];
-        UpdateCell(state.FineBin, action.Choice, reward, next.FineBin, terminal, 1f, visit);
+        UpdateCell(state.FineBin, action.Choice, reward, next.FineBin, reached, 1f, visit);
         episode.Add(new StepRecord
         {
-            StateBin = state.FineBin, NextBin = next.FineBin, Choice = action.Choice, Reward = reward, Terminal = terminal
+            StateBin = state.FineBin, NextBin = next.FineBin, Choice = action.Choice, Reward = reward, Terminal = reached
         });
     }
 
-    void UpdateCell(int bin, int choice, float reward, int nextBin, bool terminal, float scale, int visit)
+    void UpdateCell(int bin, int choice, float reward, int nextBin, bool reached, float scale, int visit)
     {
         var current = values[bin];
-        float alpha = scale * Mathf.Max(.06f, Settings.LearningRate / (1f + .025f * visit));
-        float target = reward + (terminal || (reward < 0f && nextBin == bin) ? 0f : Discount * values[nextBin][QNetwork.ArgMax(values[nextBin])]);
+        float minAlpha = Mathf.Min(.06f, Settings.LearningRate);
+        float alpha = scale * Mathf.Max(minAlpha, Settings.LearningRate / (1f + .025f * visit));
+        float target = reward + (reached ? 0f : Discount * values[nextBin][QNetwork.ArgMax(values[nextBin])]);
         current[choice] += alpha * (target - current[choice]);
     }
 
@@ -238,6 +252,28 @@ sealed class ReinforcePolicy : LearningPolicy
         targetCritic = new QNetwork(random, critic.Parameters);
     }
 
+    public override object CaptureCheckpoint() =>
+        new[]
+        {
+            (float[])Network.Parameters.Clone(),
+            (float[])critic.Parameters.Clone(),
+            (float[])targetCritic.Parameters.Clone()
+        };
+
+    public override void RestoreCheckpoint(object checkpoint)
+    {
+        if (checkpoint is float[][] triple && triple.Length >= 3)
+        {
+            Network.SetParameters(triple[0]);
+            critic.SetParameters(triple[1]);
+            targetCritic.SetParameters(triple[2]);
+        }
+        else if (checkpoint is float[] weights)
+        {
+            Network.SetParameters(weights);
+        }
+    }
+
     int Softmax(float[] scores, float temp = 1f)
     {
         int best = QNetwork.ArgMax(scores, Actions);
@@ -282,7 +318,7 @@ sealed class ReinforcePolicy : LearningPolicy
         var item = new Sample
         {
             State = state.Features, Next = next.Features, Choice = action.Choice,
-            Reward = reward, Terminal = terminal
+            Reward = reward, Terminal = reached
         };
         trajectory.Add(item);
         replay[replayCursor] = item;
@@ -290,15 +326,19 @@ sealed class ReinforcePolicy : LearningPolicy
         if (replayCount < ReplayCap) replayCount++;
 
         int goalSlack = goalCount >= 200 ? 6 : 14;
-        if (terminal && reached && (bestGoalSteps == int.MaxValue || trajectory.Count <= bestGoalSteps + goalSlack))
+        if (terminal)
         {
-            if (trajectory.Count < bestGoalSteps) bestGoalSteps = trajectory.Count;
-            for (int i = 0; i < trajectory.Count; i++)
+            if (reached && (bestGoalSteps == int.MaxValue || trajectory.Count <= bestGoalSteps + goalSlack))
             {
-                goalReplay[goalCursor] = trajectory[i];
-                goalCursor = (goalCursor + 1) % GoalCap;
-                if (goalCount < GoalCap) goalCount++;
+                if (trajectory.Count < bestGoalSteps) bestGoalSteps = trajectory.Count;
+                for (int i = 0; i < trajectory.Count; i++)
+                {
+                    goalReplay[goalCursor] = trajectory[i];
+                    goalCursor = (goalCursor + 1) % GoalCap;
+                    if (goalCount < GoalCap) goalCount++;
+                }
             }
+            trajectory.Clear();
         }
 
         observeCount++;

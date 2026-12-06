@@ -143,8 +143,10 @@ public static class ModelLibrary
     const string LeaderboardFileName = "course-leaderboard";
 
     static string CharacterName(CharacterKind ch) => ch == CharacterKind.Human ? "사람" : "테크뇽";
+    static string LearningMethodName(LearningMethod method) =>
+        Enum.IsDefined(typeof(LearningMethod), method) ? SimulationView.LearningNames[(int)method] : "AI";
 
-    static string RootFolder => Path.Combine(Application.persistentDataPath, "Technyong");
+    static string RootFolder => Path.GetFullPath(Path.Combine(Application.persistentDataPath, "Technyong"));
 
     public static string SanitizeName(string raw)
     {
@@ -162,17 +164,28 @@ public static class ModelLibrary
     }
 
     static string SafeRelativePath(string relativeName) =>
-        Path.Combine(RootFolder, relativeName + ".json");
+        DataFiles.SafePathUnderRoot(relativeName);
+
+    static bool TrySafeRelativePath(string relativeName, out string fullPath)
+    {
+        try
+        {
+            fullPath = SafeRelativePath(relativeName);
+            return true;
+        }
+        catch
+        {
+            fullPath = null;
+            return false;
+        }
+    }
+
+    static bool RelativeFileExists(string relativeName) =>
+        TrySafeRelativePath(relativeName, out string fullPath) && File.Exists(fullPath);
 
     static void SaveRelative<T>(string relativeName, T value)
     {
-        string path = SafeRelativePath(relativeName);
-        string dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        string tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonUtility.ToJson(value, true));
-        if (File.Exists(path)) File.Delete(path);
-        File.Move(tmp, path);
+        DataFiles.WriteJsonAtomic(SafeRelativePath(relativeName), value);
     }
 
     static T LoadRelative<T>(string relativeName) where T : class
@@ -185,8 +198,12 @@ public static class ModelLibrary
     static void DeleteRelative(string relativeName)
     {
         if (string.IsNullOrEmpty(relativeName)) return;
-        string path = SafeRelativePath(relativeName);
-        if (File.Exists(path)) File.Delete(path);
+        try
+        {
+            string path = SafeRelativePath(relativeName);
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (InvalidDataException) { }
     }
 
     static SavedModelIndex LoadIndex()
@@ -201,6 +218,7 @@ public static class ModelLibrary
     }
 
     static void SaveIndex(SavedModelIndex idx) => SaveRelative(IndexFile, idx);
+    static void TrySaveIndex(SavedModelIndex idx) { try { SaveIndex(idx); } catch { } }
 
     public static string LegacyMotorFileName(MotorTask task, CharacterKind ch) =>
         (task == MotorTask.Walk ? "walk-model-" : "jump-model-") + (ch == CharacterKind.Human ? "human" : "technyong");
@@ -286,6 +304,7 @@ public static class ModelLibrary
         if (string.IsNullOrEmpty(name)) return false;
         var idx = LoadIndex();
         return idx.entries.Any(e =>
+            e != null &&
             e.category == category &&
             (!character.HasValue || e.character == character.Value) &&
             string.Equals(e.name, name, StringComparison.OrdinalIgnoreCase));
@@ -302,12 +321,12 @@ public static class ModelLibrary
         var category = task == MotorTask.Walk ? ModelCategory.Walk : ModelCategory.Jump;
         var idx = LoadIndex();
         var dup = idx.entries.FirstOrDefault(e =>
-            e.category == category && e.character == ch &&
+            e != null && e.category == category && e.character == ch &&
             string.Equals(e.name, name, StringComparison.OrdinalIgnoreCase));
 
         if (dup != null && !overwrite)
         {
-            name = MakeUniqueName(name, idx.entries.Where(e => e.category == category && e.character == ch).Select(e => e.name));
+            name = MakeUniqueName(name, idx.entries.Where(e => e != null && e.category == category && e.character == ch).Select(e => e.name));
             dup = null;
         }
 
@@ -320,10 +339,8 @@ public static class ModelLibrary
             : $"{chName} · {model.completedPairs}쌍 갱신";
         string now = DateTime.Now.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
 
+        bool wasModel = dup != null && dup.hasModel;
         SaveRelative(fileName, model);
-        // 기존 단일 파일 호환성 유지 (실제 학습 가중치가 있을 때만 갱신)
-        if (hasModel)
-            DataFiles.Save(LegacyMotorFileName(task, ch), model);
 
         if (dup != null)
         {
@@ -334,9 +351,14 @@ public static class ModelLibrary
             idx.entries.Remove(dup);
             idx.entries.Insert(0, dup);
             SaveIndex(idx);
+            if (hasModel) DataFiles.Save(LegacyMotorFileName(task, ch), model);
+            else if (wasModel) SyncLegacyModelFile(idx, category, ch);
             finalName = dup.name;
             return dup;
         }
+
+        if (hasModel)
+            DataFiles.Save(LegacyMotorFileName(task, ch), model);
 
         var entry = new SavedModelEntry
         {
@@ -383,7 +405,7 @@ public static class ModelLibrary
         return SaveMotorModel(rawName, task, ch, bundle, overwrite, out finalName, SavedEntryKind.SettingsPreset);
     }
 
-    static MotorSettings CloneMotorSettings(MotorSettings src)
+    public static MotorSettings CloneMotorSettings(MotorSettings src)
     {
         if (src == null) return null;
         return new MotorSettings
@@ -409,6 +431,8 @@ public static class ModelLibrary
         SavedEntryKind kind = SavedEntryKind.TrainedModel)
     {
         if (model == null) throw new InvalidOperationException("저장할 길찾기 데이터가 없습니다.");
+        if (!Enum.IsDefined(typeof(LearningMethod), model.method))
+            throw new InvalidDataException("유효하지 않은 길찾기 알고리즘입니다.");
         if (kind == SavedEntryKind.TrainedModel)
             model.Validate();
         string name = SanitizeName(rawName);
@@ -416,12 +440,12 @@ public static class ModelLibrary
 
         var idx = LoadIndex();
         var dup = idx.entries.FirstOrDefault(e =>
-            e.category == ModelCategory.Navigation &&
+            e != null && e.category == ModelCategory.Navigation &&
             string.Equals(e.name, name, StringComparison.OrdinalIgnoreCase));
 
         if (dup != null && !overwrite)
         {
-            name = MakeUniqueName(name, idx.entries.Where(e => e.category == ModelCategory.Navigation).Select(e => e.name));
+            name = MakeUniqueName(name, idx.entries.Where(e => e != null && e.category == ModelCategory.Navigation).Select(e => e.name));
             dup = null;
         }
 
@@ -433,17 +457,15 @@ public static class ModelLibrary
         }
         string id = dup != null ? dup.id : $"nav_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N").Substring(0, 6)}";
         string fileName = dup != null ? dup.fileName : Path.Combine("models", id);
-        string methodName = SimulationView.LearningNames[(int)model.method];
+        string methodName = LearningMethodName(model.method);
         string mapTag = DescribeCourseName(map, shortTag: true);
         string summary = kind == SavedEntryKind.SettingsPreset
             ? (hasModel ? $"{methodName} · 설정+모델 · {mapTag}" : $"{methodName} · 학습 설정 · {mapTag}")
             : $"{methodName} · {mapTag}";
         string now = DateTime.Now.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
 
+        bool wasModel = dup != null && dup.hasModel;
         SaveRelative(fileName, model);
-        // 기존 단일 파일 호환성 유지 (실제 학습 정책이 있을 때만 갱신)
-        if (hasModel)
-            DataFiles.Save("navigation-model", model);
 
         if (dup != null)
         {
@@ -455,9 +477,14 @@ public static class ModelLibrary
             idx.entries.Remove(dup);
             idx.entries.Insert(0, dup);
             SaveIndex(idx);
+            if (hasModel) DataFiles.Save("navigation-model", model);
+            else if (wasModel) SyncLegacyModelFile(idx, ModelCategory.Navigation, CharacterKind.Technyong);
             finalName = dup.name;
             return dup;
         }
+
+        if (hasModel)
+            DataFiles.Save("navigation-model", model);
 
         var entry = new SavedModelEntry
         {
@@ -483,7 +510,9 @@ public static class ModelLibrary
         ContinuousMap map, bool overwrite, out string finalName)
     {
         if (prefs == null) throw new InvalidOperationException("저장할 길찾기 설정이 없습니다.");
-        bool hasTrained = trainedModelOrNull != null && trainedModelOrNull.method == prefs.learning && trainedModelOrNull.HasTrainedPolicy();
+        bool mapMatches = map == null || (trainedModelOrNull != null && trainedModelOrNull.MatchesMapKey(map));
+        bool hasTrained = trainedModelOrNull != null && trainedModelOrNull.method == prefs.learning &&
+                          trainedModelOrNull.HasTrainedPolicy() && mapMatches;
         var bundle = new NavigationModel
         {
             method = prefs.learning,
@@ -523,13 +552,13 @@ public static class ModelLibrary
         for (int i = idx.entries.Count - 1; i >= 0; i--)
         {
             var e = idx.entries[i];
-            if (!File.Exists(SafeRelativePath(e.fileName)))
+            if (e == null || !RelativeFileExists(e.fileName))
             {
                 idx.entries.RemoveAt(i);
                 dirty = true;
             }
         }
-        if (dirty) SaveIndex(idx);
+        if (dirty) TrySaveIndex(idx);
 
         foreach (var e in idx.entries)
             if (e.category == category && e.character == ch && e.hasModel)
@@ -571,13 +600,13 @@ public static class ModelLibrary
         for (int i = idx.entries.Count - 1; i >= 0; i--)
         {
             var e = idx.entries[i];
-            if (!File.Exists(SafeRelativePath(e.fileName)))
+            if (e == null || !RelativeFileExists(e.fileName))
             {
                 idx.entries.RemoveAt(i);
                 dirty = true;
             }
         }
-        if (dirty) SaveIndex(idx);
+        if (dirty) TrySaveIndex(idx);
 
         foreach (var e in idx.entries)
             if (e.category == ModelCategory.Navigation && e.hasModel)
@@ -619,13 +648,13 @@ public static class ModelLibrary
         for (int i = idx.entries.Count - 1; i >= 0; i--)
         {
             var e = idx.entries[i];
-            if (!File.Exists(SafeRelativePath(e.fileName)))
+            if (e == null || !RelativeFileExists(e.fileName))
             {
                 idx.entries.RemoveAt(i);
                 dirty = true;
             }
         }
-        if (dirty) SaveIndex(idx);
+        if (dirty) TrySaveIndex(idx);
 
         foreach (var e in idx.entries)
         {
@@ -664,9 +693,14 @@ public static class ModelLibrary
         // 리더보드 저장 항목 통합 포함 (해당 캐릭터 상위 5개 기준)
         foreach (var lb in ListLeaderboard(ch))
         {
-            bool hasTaskModel = task == MotorTask.Walk ? lb.hasWalkModel : lb.hasJumpModel;
             var snap = LoadLeaderboardSnapshot(lb.id);
-            bool hasTaskSettings = snap != null && (task == MotorTask.Walk ? snap.hasWalkSettings : snap.hasJumpSettings);
+            if (snap == null) continue;
+            var taskModel = task == MotorTask.Walk ? snap.walkModel : snap.jumpModel;
+            bool hasTaskModel = (task == MotorTask.Walk ? snap.hasWalkModel : snap.hasJumpModel) &&
+                                taskModel != null && taskModel.Compatible(task, ch);
+            var taskSettings = task == MotorTask.Walk ? snap.walkSettings : snap.jumpSettings;
+            bool hasTaskSettings = (task == MotorTask.Walk ? snap.hasWalkSettings : snap.hasJumpSettings) &&
+                                   SimulationView.ValidMotorSettings(taskSettings);
             if (requireTrainedModel && !hasTaskModel) continue;
             if (!hasTaskModel && !hasTaskSettings) continue;
             list.Add(new SavedModelEntry
@@ -694,13 +728,13 @@ public static class ModelLibrary
         for (int i = idx.entries.Count - 1; i >= 0; i--)
         {
             var e = idx.entries[i];
-            if (!File.Exists(SafeRelativePath(e.fileName)))
+            if (e == null || !RelativeFileExists(e.fileName))
             {
                 idx.entries.RemoveAt(i);
                 dirty = true;
             }
         }
-        if (dirty) SaveIndex(idx);
+        if (dirty) TrySaveIndex(idx);
 
         foreach (var e in idx.entries)
         {
@@ -739,12 +773,13 @@ public static class ModelLibrary
         {
             var snap = LoadLeaderboardSnapshot(lb.id);
             bool hasNavModel = lb.hasNavModel && snap != null && snap.hasNavModel && snap.navModel != null && snap.navModel.HasTrainedPolicy();
-            bool hasNavSettings = snap != null && snap.hasNavSettings && snap.navSettings != null;
+            bool hasNavSettings = snap != null && snap.hasNavSettings && IsValidNavPreferences(snap.navSettings);
             if (requireTrainedModel && !hasNavModel) continue;
             if (!hasNavModel && !hasNavSettings) continue;
             LearningMethod method = hasNavModel
                 ? snap.navModel.method
-                : (hasNavSettings ? snap.navSettings.learning : lb.courseRecommendedAi);
+                : (hasNavSettings ? snap.navSettings.learning
+                    : (Enum.IsDefined(typeof(LearningMethod), lb.courseRecommendedAi) ? lb.courseRecommendedAi : LearningMethod.Dqn));
             list.Add(new SavedModelEntry
             {
                 id = "lb_entry_" + lb.id + "_nav",
@@ -753,7 +788,7 @@ public static class ModelLibrary
                 kind = SavedEntryKind.Leaderboard,
                 character = lb.character,
                 navMethod = method,
-                summary = $"{CharacterName(lb.character)} · {SimulationView.LearningNames[(int)method]} · {lb.courseName} · {lb.timeSeconds:F2}초" + (hasNavModel ? " · 모델 포함" : " · 설정 포함"),
+                summary = $"{CharacterName(lb.character)} · {LearningMethodName(method)} · {lb.courseName} · {lb.timeSeconds:F2}초" + (hasNavModel ? " · 모델 포함" : " · 설정 포함"),
                 savedAt = lb.savedAt,
                 hasModel = hasNavModel,
                 leaderboardId = lb.id
@@ -771,11 +806,12 @@ public static class ModelLibrary
             if (snap == null) throw new InvalidDataException("리더보드 스냅샷을 찾을 수 없습니다.");
             var m = expectedTask == MotorTask.Walk ? snap.walkModel : snap.jumpModel;
             bool hasModel = (expectedTask == MotorTask.Walk ? snap.hasWalkModel : snap.hasJumpModel) && m != null && m.Compatible(expectedTask, expectedChar);
-            bool hasSet = expectedTask == MotorTask.Walk ? snap.hasWalkSettings : snap.hasJumpSettings;
+            bool hasSet = (expectedTask == MotorTask.Walk ? snap.hasWalkSettings : snap.hasJumpSettings) &&
+                          SimulationView.ValidMotorSettings(expectedTask == MotorTask.Walk ? snap.walkSettings : snap.jumpSettings);
             var set = expectedTask == MotorTask.Walk ? snap.walkSettings : snap.jumpSettings;
             if (hasModel)
             {
-                if (!m.hasSettings && hasSet && set != null)
+                if (!m.hasSettings && hasSet)
                 {
                     m.hasSettings = true;
                     m.savedSettings = CloneMotorSettings(set);
@@ -784,7 +820,7 @@ public static class ModelLibrary
                 }
                 return m;
             }
-            if (hasSet && set != null)
+            if (hasSet)
             {
                 return new MotorModel
                 {
@@ -816,9 +852,10 @@ public static class ModelLibrary
         {
             var snap = LoadLeaderboardSnapshot(entry.leaderboardId);
             if (snap == null) throw new InvalidDataException("리더보드 스냅샷을 찾을 수 없습니다.");
+            bool hasValidNavSettings = snap.hasNavSettings && IsValidNavPreferences(snap.navSettings);
             if (snap.hasNavModel && snap.navModel != null && snap.navModel.HasTrainedPolicy())
             {
-                if (!snap.navModel.hasSettings && snap.hasNavSettings && snap.navSettings != null)
+                if (!snap.navModel.hasSettings && hasValidNavSettings)
                 {
                     snap.navModel.hasSettings = true;
                     snap.navModel.savedSettings = snap.navSettings;
@@ -835,7 +872,7 @@ public static class ModelLibrary
                 }
                 return snap.navModel;
             }
-            if (snap.hasNavSettings && snap.navSettings != null)
+            if (hasValidNavSettings)
             {
                 MapData navMapData = null;
                 if (snap.hasCourseMap && snap.courseMap != null)
@@ -878,6 +915,51 @@ public static class ModelLibrary
         return model;
     }
 
+    static bool IsValidNavPreferences(SimulationView.NavigationPreferences prefs) =>
+        prefs != null && prefs.version == 1 && prefs.values != null &&
+        prefs.values.Length == SimulationView.NavigationFields.Length &&
+        !prefs.values.Any(v => v == null || v.Length > 24) &&
+        prefs.drive >= 0 && prefs.drive <= 2 &&
+        Enum.IsDefined(typeof(LearningMethod), prefs.learning) &&
+        Enum.IsDefined(typeof(SearchMethod), prefs.search) &&
+        (prefs.parameters == null || prefs.parameters.Length <= 24000);
+
+    static void SyncLegacyModelFile(SavedModelIndex idx, ModelCategory category, CharacterKind ch)
+    {
+        if (category == ModelCategory.Navigation)
+        {
+            var nextNav = idx.entries.FirstOrDefault(e => e != null && e.category == ModelCategory.Navigation && e.hasModel);
+            if (nextNav == null)
+                DeleteRelative("navigation-model");
+            else
+            {
+                try
+                {
+                    var remaining = LoadNavigationModel(nextNav);
+                    DataFiles.Save("navigation-model", remaining);
+                }
+                catch { DeleteRelative("navigation-model"); }
+            }
+        }
+        else
+        {
+            MotorTask t = category == ModelCategory.Walk ? MotorTask.Walk : MotorTask.Jump;
+            string legacyName = LegacyMotorFileName(t, ch);
+            var nextMotor = idx.entries.FirstOrDefault(e => e != null && e.category == category && e.character == ch && e.hasModel);
+            if (nextMotor == null)
+                DeleteRelative(legacyName);
+            else
+            {
+                try
+                {
+                    var remaining = LoadMotorModel(nextMotor, t, ch);
+                    DataFiles.Save(legacyName, remaining);
+                }
+                catch { DeleteRelative(legacyName); }
+            }
+        }
+    }
+
     public static bool DeleteModelEntry(SavedModelEntry entry)
     {
         if (entry == null) return false;
@@ -887,42 +969,12 @@ public static class ModelLibrary
         if (!entry.isLegacy)
         {
             var idx = LoadIndex();
-            idx.entries.RemoveAll(e => e.id == entry.id);
+            idx.entries.RemoveAll(e => e == null || e.id == entry.id);
             SaveIndex(idx);
 
-            // 삭제 후 남은 최신 학습 모델이 있으면 단일 호환 파일도 동기화하고, 없으면 함께 정리한다.
-            if (entry.category == ModelCategory.Navigation)
-            {
-                var nextNav = idx.entries.FirstOrDefault(e => e.category == ModelCategory.Navigation && e.hasModel);
-                if (nextNav == null)
-                    DeleteRelative("navigation-model");
-                else
-                {
-                    try
-                    {
-                        var remaining = LoadNavigationModel(nextNav);
-                        DataFiles.Save("navigation-model", remaining);
-                    }
-                    catch { DeleteRelative("navigation-model"); }
-                }
-            }
-            else
-            {
-                MotorTask t = entry.category == ModelCategory.Walk ? MotorTask.Walk : MotorTask.Jump;
-                string legacyName = LegacyMotorFileName(t, entry.character);
-                var nextMotor = idx.entries.FirstOrDefault(e => e.category == entry.category && e.character == entry.character && e.hasModel);
-                if (nextMotor == null)
-                    DeleteRelative(legacyName);
-                else
-                {
-                    try
-                    {
-                        var remaining = LoadMotorModel(nextMotor, t, entry.character);
-                        DataFiles.Save(legacyName, remaining);
-                    }
-                    catch { DeleteRelative(legacyName); }
-                }
-            }
+            // 실제 학습 모델 항목을 삭제한 경우에만 단일 호환 파일을 동기화/정리한다(설정 전용 프리셋 삭제 시 기존 레거시 모델 보존).
+            if (entry.hasModel)
+                SyncLegacyModelFile(idx, entry.category, entry.character);
         }
         return true;
     }
@@ -973,44 +1025,59 @@ public static class ModelLibrary
         return group.Take(MaxLeaderboardEntries).ToList();
     }
 
+    static int CompareFiniteAsc(float a, float b)
+    {
+        bool af = DataFiles.Finite(a), bf = DataFiles.Finite(b);
+        if (af != bf) return af ? -1 : 1;
+        if (!af) return 0;
+        return a.CompareTo(b);
+    }
+
     static void SortLeaderboard(List<LeaderboardEntry> entries)
     {
         entries.Sort((a, b) =>
         {
-            int t = a.timeSeconds.CompareTo(b.timeSeconds);
+            int t = CompareFiniteAsc(a.timeSeconds, b.timeSeconds);
             if (t != 0) return t;
             int c = a.collisions.CompareTo(b.collisions);
             if (c != 0) return c;
-            return a.distance.CompareTo(b.distance);
+            int d = CompareFiniteAsc(a.distance, b.distance);
+            if (d != 0) return d;
+            int s = string.CompareOrdinal(a.savedAt ?? "", b.savedAt ?? "");
+            if (s != 0) return s;
+            return string.CompareOrdinal(a.id ?? "", b.id ?? "");
         });
     }
 
     public static bool TryGetEvictedLeaderboardEntry(LeaderboardEntry candidate, out LeaderboardEntry evicted)
     {
         evicted = null;
-        if (candidate == null) return false;
+        if (candidate == null || !DataFiles.Finite(candidate.timeSeconds) || candidate.timeSeconds < 0f ||
+            !DataFiles.Finite(candidate.distance) || candidate.distance < 0f)
+            return false;
 
         var file = LoadLeaderboardFile();
         var sameChar = file.entries.Where(e => e != null && e.character == candidate.character).ToList();
         SortLeaderboard(sameChar);
         if (sameChar.Count < MaxLeaderboardEntries) return false;
 
-        var sim = sameChar.Take(MaxLeaderboardEntries).ToList();
-        const string previewId = "__candidate_eviction_preview__";
-        sim.Add(new LeaderboardEntry
+        const string previewId = "\uffff__candidate_eviction_preview__";
+        string previewSavedAt = DateTime.Now.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
+        sameChar.Add(new LeaderboardEntry
         {
             id = previewId,
             character = candidate.character,
             timeSeconds = candidate.timeSeconds,
             collisions = candidate.collisions,
-            distance = candidate.distance
+            distance = candidate.distance,
+            savedAt = previewSavedAt
         });
-        SortLeaderboard(sim);
+        SortLeaderboard(sameChar);
 
-        int insertedIndex = sim.FindIndex(e => e.id == previewId);
-        if (insertedIndex >= 0 && insertedIndex < MaxLeaderboardEntries && sim.Count > MaxLeaderboardEntries)
+        int insertedIndex = sameChar.FindIndex(e => e.id == previewId);
+        if (insertedIndex >= 0 && insertedIndex < MaxLeaderboardEntries && sameChar.Count > MaxLeaderboardEntries)
         {
-            evicted = sim[MaxLeaderboardEntries];
+            evicted = sameChar[MaxLeaderboardEntries];
             return evicted != null;
         }
         return false;
@@ -1040,6 +1107,8 @@ public static class ModelLibrary
             return false;
         }
 
+        try
+        {
         var savedItems = new List<string>();
         ContinuousMap courseMap = null;
         if (snapshot != null && snapshot.hasCourseMap && snapshot.courseMap != null)
@@ -1052,12 +1121,13 @@ public static class ModelLibrary
         // 1) 걷기 모델·설정 독립 복사 (스냅샷에 없으면 해당 캐릭터 기본 추천 모델로 하위 호환 보완)
         bool hasWalkModel = snapshot != null && snapshot.hasWalkModel && snapshot.walkModel != null &&
                             snapshot.walkModel.Compatible(MotorTask.Walk, entry.character);
-        bool hasWalkSettings = snapshot != null && snapshot.hasWalkSettings && snapshot.walkSettings != null;
+        bool hasWalkSettings = snapshot != null && snapshot.hasWalkSettings &&
+                               SimulationView.ValidMotorSettings(snapshot.walkSettings);
         MotorModel walkToSave;
         if (hasWalkModel)
         {
             walkToSave = JsonUtility.FromJson<MotorModel>(JsonUtility.ToJson(snapshot.walkModel));
-            if (!walkToSave.hasSettings || walkToSave.savedSettings == null)
+            if (!walkToSave.hasSettings || !SimulationView.ValidMotorSettings(walkToSave.savedSettings))
             {
                 walkToSave.hasSettings = true;
                 walkToSave.savedSettings = hasWalkSettings
@@ -1085,12 +1155,13 @@ public static class ModelLibrary
         // 2) 점프 모델·설정 독립 복사 (스냅샷에 없으면 해당 캐릭터 기본 추천 모델로 하위 호환 보완)
         bool hasJumpModel = snapshot != null && snapshot.hasJumpModel && snapshot.jumpModel != null &&
                             snapshot.jumpModel.Compatible(MotorTask.Jump, entry.character);
-        bool hasJumpSettings = snapshot != null && snapshot.hasJumpSettings && snapshot.jumpSettings != null;
+        bool hasJumpSettings = snapshot != null && snapshot.hasJumpSettings &&
+                               SimulationView.ValidMotorSettings(snapshot.jumpSettings);
         MotorModel jumpToSave;
         if (hasJumpModel)
         {
             jumpToSave = JsonUtility.FromJson<MotorModel>(JsonUtility.ToJson(snapshot.jumpModel));
-            if (!jumpToSave.hasSettings || jumpToSave.savedSettings == null)
+            if (!jumpToSave.hasSettings || !SimulationView.ValidMotorSettings(jumpToSave.savedSettings))
             {
                 jumpToSave.hasSettings = true;
                 jumpToSave.savedSettings = hasJumpSettings
@@ -1113,12 +1184,11 @@ public static class ModelLibrary
 
         // 3) 길찾기 AI 모델 또는 설정 독립 복사
         bool hasNavModel = snapshot != null && snapshot.hasNavModel && snapshot.navModel != null && snapshot.navModel.HasTrainedPolicy();
-        bool hasNavSettings = snapshot != null && snapshot.hasNavSettings && snapshot.navSettings != null &&
-                              snapshot.navSettings.values != null && snapshot.navSettings.values.Length > 0;
+        bool hasNavSettings = snapshot != null && snapshot.hasNavSettings && IsValidNavPreferences(snapshot.navSettings);
         if (hasNavModel)
         {
             var navCopy = JsonUtility.FromJson<NavigationModel>(JsonUtility.ToJson(snapshot.navModel));
-            if (!navCopy.hasSettings && hasNavSettings)
+            if ((!navCopy.hasSettings || !navCopy.HasValidSettings()) && hasNavSettings)
             {
                 navCopy.hasSettings = true;
                 navCopy.savedSettings = JsonUtility.FromJson<SimulationView.NavigationPreferences>(
@@ -1149,15 +1219,22 @@ public static class ModelLibrary
 
         summary = $"'{cleanBase}' 이름으로 {string.Join(" · ", savedItems)}을 내 저장소에 저장했습니다.";
         return true;
+        }
+        catch (Exception ex)
+        {
+            summary = "내 저장소 저장 실패: " + ex.Message;
+            return false;
+        }
     }
 
     public static bool SaveLeaderboardEntry(string rawName, LeaderboardEntry entry, LeaderboardSnapshot snapshot,
         out int rank, out string message)
     {
-        if (entry == null)
+        if (entry == null || !DataFiles.Finite(entry.timeSeconds) || entry.timeSeconds < 0f ||
+            !DataFiles.Finite(entry.distance) || entry.distance < 0f)
         {
             rank = -1;
-            message = "저장할 완주 기록이 없습니다.";
+            message = "저장할 완주 기록이 유효하지 않습니다.";
             return false;
         }
 
@@ -1193,19 +1270,30 @@ public static class ModelLibrary
         if (snapshot != null)
             SaveRelative(SnapshotFileFor(entry.id), snapshot);
 
+        var droppedIds = new List<string>();
         while (sameChar.Count > MaxLeaderboardEntries)
         {
             var dropped = sameChar[sameChar.Count - 1];
             sameChar.RemoveAt(sameChar.Count - 1);
-            DeleteRelative(SnapshotFileFor(dropped.id));
+            droppedIds.Add(dropped.id);
         }
 
-        // 다른 캐릭터의 기록은 그대로 보존하고, 현재 캐릭터의 정렬된 상위 5개와 합쳐 저장한다.
+        // 다른 캐릭터의 기록은 그대로 보존하고, 현재 캐릭터의 정렬된 상위 5개와 합쳐 먼저 인덱스를 커밋한 뒤 밀려난 스냅샷을 정리한다.
         var combined = new List<LeaderboardEntry>(otherChars.Count + sameChar.Count);
         combined.AddRange(otherChars);
         combined.AddRange(sameChar);
         file.entries = combined;
-        SaveLeaderboardFile(file);
+        try
+        {
+            SaveLeaderboardFile(file);
+        }
+        catch
+        {
+            if (snapshot != null) DeleteRelative(SnapshotFileFor(entry.id));
+            throw;
+        }
+        foreach (string droppedId in droppedIds)
+            DeleteRelative(SnapshotFileFor(droppedId));
 
         rank = insertedIndex + 1;
         message = $"{charName} 리더보드 {rank}위로 저장되었습니다. ({name})";
@@ -1223,7 +1311,7 @@ public static class ModelLibrary
     {
         if (string.IsNullOrEmpty(entryId)) return false;
         var file = LoadLeaderboardFile();
-        int removed = file.entries.RemoveAll(e => e.id == entryId);
+        int removed = file.entries.RemoveAll(e => e == null || e.id == entryId);
         if (removed > 0)
         {
             SaveLeaderboardFile(file);
@@ -1246,7 +1334,8 @@ public static class ModelLibrary
             {
                 foreach (string file in Directory.GetFiles(RootFolder, pattern, SearchOption.TopDirectoryOnly))
                 {
-                    if (seen.Add(file)) results.Add(file);
+                    string normalized = Path.GetFullPath(file);
+                    if (seen.Add(normalized)) results.Add(normalized);
                 }
             }
             catch { }
@@ -1295,7 +1384,7 @@ public static class ModelLibrary
         {
             if (e == null || e.category != category) continue;
             if (character.HasValue && e.character != character.Value) continue;
-            if (!File.Exists(SafeRelativePath(e.fileName))) continue;
+            if (!RelativeFileExists(e.fileName)) continue;
             count++;
             if (e.hasModel)
             {
@@ -1337,7 +1426,7 @@ public static class ModelLibrary
         foreach (var e in idx.entries)
         {
             if (e == null || e.category != ModelCategory.Navigation) continue;
-            if (!File.Exists(SafeRelativePath(e.fileName))) continue;
+            if (!RelativeFileExists(e.fileName)) continue;
             count++;
             if (e.hasModel) hasNavModel = true;
         }
@@ -1357,11 +1446,29 @@ public static class ModelLibrary
         var targets = file.entries.Where(e => e != null && e.character == character).ToList();
         if (targets.Count == 0) return 0;
 
+        file.entries.RemoveAll(e => e == null || e.character == character);
+        SaveLeaderboardFile(file);
+
         foreach (var entry in targets)
             DeleteRelative(SnapshotFileFor(entry.id));
 
-        file.entries.RemoveAll(e => e == null || e.character == character);
-        SaveLeaderboardFile(file);
+        // 인덱스 밖의 고아 리더보드 스냅샷 파일 정리
+        string lbDir = Path.Combine(RootFolder, "leaderboard");
+        if (Directory.Exists(lbDir))
+        {
+            var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var e in file.entries)
+            {
+                if (e != null && !string.IsNullOrEmpty(e.id) &&
+                    TrySafeRelativePath(SnapshotFileFor(e.id), out string snapPath))
+                    referenced.Add(snapPath);
+            }
+            foreach (string path in Directory.GetFiles(lbDir, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                string full = Path.GetFullPath(path);
+                if (!referenced.Contains(full)) DeleteFilePath(full);
+            }
+        }
         return targets.Count;
     }
 
@@ -1381,16 +1488,29 @@ public static class ModelLibrary
             var e = idx.entries[i];
             if (e == null || e.category != category) continue;
             if (character.HasValue && e.character != character.Value) continue;
-            if (e.hasModel)
+            bool existed = RelativeFileExists(e.fileName);
+            if (existed && e.hasModel)
             {
                 if (e.character == CharacterKind.Human) hasHumanModel = true;
                 else hasTechModel = true;
             }
             DeleteRelative(e.fileName);
             idx.entries.RemoveAt(i);
-            removed++;
+            if (existed) removed++;
         }
         SaveIndex(idx);
+
+        // 전체 캐릭터 정리 시 models/ 폴더의 해당 과제 고아 파일도 정리
+        if (!character.HasValue)
+        {
+            string modelsDir = Path.Combine(RootFolder, "models");
+            if (Directory.Exists(modelsDir))
+            {
+                string pattern = task == MotorTask.Walk ? "walk_*.json" : "jump_*.json";
+                foreach (string path in Directory.GetFiles(modelsDir, pattern, SearchOption.TopDirectoryOnly))
+                    DeleteFilePath(path);
+            }
+        }
 
         // 레거시 모델 파일 및 설정 파일 정리
         string prefix = task == MotorTask.Walk ? "walk-model-" : "jump-model-";
@@ -1442,12 +1562,20 @@ public static class ModelLibrary
         {
             var e = idx.entries[i];
             if (e == null || e.category != ModelCategory.Navigation) continue;
-            if (e.hasModel) hasNavModel = true;
+            bool existed = RelativeFileExists(e.fileName);
+            if (existed && e.hasModel) hasNavModel = true;
             DeleteRelative(e.fileName);
             idx.entries.RemoveAt(i);
-            removed++;
+            if (existed) removed++;
         }
         SaveIndex(idx);
+
+        string modelsDir = Path.Combine(RootFolder, "models");
+        if (Directory.Exists(modelsDir))
+        {
+            foreach (string path in Directory.GetFiles(modelsDir, "nav_*.json", SearchOption.TopDirectoryOnly))
+                DeleteFilePath(path);
+        }
 
         if (DeleteFilePath(SafeRelativePath("navigation-model")) && !hasNavModel) removed++;
         if (DeleteFilePath(SafeRelativePath("dqn-model"))) removed++;
@@ -1469,6 +1597,7 @@ public static class ModelLibrary
     }
 
     static void SaveMapIndex(SavedMapIndex idx) => SaveRelative(MapIndexFile, idx);
+    static void TrySaveMapIndex(SavedMapIndex idx) { try { SaveMapIndex(idx); } catch { } }
 
     static string LegacyMapFileName(MapOriginKind origin) => origin == MapOriginKind.Course ? "course-map" : "map";
 
@@ -1517,6 +1646,8 @@ public static class ModelLibrary
         string fileName = dup != null ? dup.fileName : Path.Combine("maps", id);
         string now = DateTime.Now.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
 
+        bool originChanged = dup != null && dup.origin != origin;
+        MapOriginKind oldOrigin = dup != null ? dup.origin : origin;
         var data = MapData.Capture(map);
         SaveRelative(fileName, data);
         // 기존 단일 파일(map.json / course-map.json) 하위 호환 유지
@@ -1533,6 +1664,17 @@ public static class ModelLibrary
             idx.entries.Remove(dup);
             idx.entries.Insert(0, dup);
             SaveMapIndex(idx);
+            if (originChanged)
+            {
+                var remainingOld = idx.entries.FirstOrDefault(e => e != null && e.origin == oldOrigin);
+                if (remainingOld == null)
+                    DeleteRelative(LegacyMapFileName(oldOrigin));
+                else
+                {
+                    try { DataFiles.Save(LegacyMapFileName(oldOrigin), MapData.Capture(LoadSavedMap(remainingOld))); }
+                    catch { DeleteRelative(LegacyMapFileName(oldOrigin)); }
+                }
+            }
             finalName = dup.name;
             return dup;
         }
@@ -1582,13 +1724,13 @@ public static class ModelLibrary
         for (int i = idx.entries.Count - 1; i >= 0; i--)
         {
             var e = idx.entries[i];
-            if (e == null || !File.Exists(SafeRelativePath(e.fileName)))
+            if (e == null || !RelativeFileExists(e.fileName))
             {
                 idx.entries.RemoveAt(i);
                 dirty = true;
             }
         }
-        if (dirty) SaveMapIndex(idx);
+        if (dirty) TrySaveMapIndex(idx);
 
         bool hasNav = false, hasCourse = false;
         foreach (var e in idx.entries)
@@ -1630,7 +1772,7 @@ public static class ModelLibrary
             foreach (var m in modelIdx.entries)
             {
                 if (m == null || m.category != ModelCategory.Navigation) continue;
-                if (!File.Exists(SafeRelativePath(m.fileName))) continue;
+                if (!RelativeFileExists(m.fileName)) continue;
                 try
                 {
                     var navBundle = LoadRelative<NavigationModel>(m.fileName);
@@ -1751,11 +1893,15 @@ public static class ModelLibrary
         {
             var e = idx.entries[i];
             if (e == null) { idx.entries.RemoveAt(i); continue; }
-            if (e.origin == MapOriginKind.Course) hasCourse = true;
-            else hasNav = true;
+            bool existed = RelativeFileExists(e.fileName);
+            if (existed)
+            {
+                if (e.origin == MapOriginKind.Course) hasCourse = true;
+                else hasNav = true;
+            }
             DeleteRelative(e.fileName);
             idx.entries.RemoveAt(i);
-            removed++;
+            if (existed) removed++;
         }
         SaveMapIndex(idx);
 

@@ -20,8 +20,8 @@ public sealed class MapEditor
     {
         if (Tool == MapTool.Select)
         {
-            Selected = picked;
-            message = picked >= 0 ? "장애물이 선택되었습니다. 이동·회전·크기 변경·삭제를 사용할 수 있습니다."
+            Selected = picked >= 0 && picked < Map.Obstacles.Count ? picked : -1;
+            message = Selected >= 0 ? "장애물이 선택되었습니다. 이동·회전·크기 변경·삭제를 사용할 수 있습니다."
                 : "장애물의 몸체를 클릭해 선택하세요.";
             return false;
         }
@@ -80,8 +80,9 @@ public sealed class MapEditor
     bool GetSelected(out MapObstacle obstacle, out string message)
     {
         obstacle = default;
-        if (Selected < 0)
+        if (Selected < 0 || Selected >= Map.Obstacles.Count)
         {
+            Selected = -1;
             message = "먼저 선택 모드에서 장애물을 클릭하세요.";
             return false;
         }

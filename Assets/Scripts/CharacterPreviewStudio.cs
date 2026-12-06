@@ -11,10 +11,12 @@ public sealed class CharacterPreviewStudio : MonoBehaviour
 {
     const float BaseSpinSpeed = 34f;
     const float HoverSpinSpeed = 58f;
+    const int PreviewLayer = 31;
     static readonly Vector3 StudioOrigin = new Vector3(0f, -260f, 0f);
     static readonly Color StudioBackdrop = new Color(.102f, .112f, .130f, 1f);
 
     readonly List<UnityEngine.Object> ownedAssets = new List<UnityEngine.Object>();
+    readonly List<Camera> previewCameras = new List<Camera>();
     GameObject studioRoot;
     Transform technyongPivot, humanPivot;
     RenderTexture technyongRt, humanRt;
@@ -87,7 +89,7 @@ public sealed class CharacterPreviewStudio : MonoBehaviour
         stand.transform.localPosition = new Vector3(0f, -.022f, 0f);
         stand.transform.localScale = new Vector3(pedestalRadius * 2f, .022f, pedestalRadius * 2f);
         var col = stand.GetComponent<Collider>();
-        if (col != null) Destroy(col);
+        if (col != null) DataFiles.SafeDestroy(col);
         var standMat = TechnyongCharacter.CreateLitMaterial(new Color(.165f, .184f, .216f), null, .25f);
         ownedAssets.Add(standMat);
         stand.GetComponent<Renderer>().sharedMaterial = standMat;
@@ -119,13 +121,41 @@ public sealed class CharacterPreviewStudio : MonoBehaviour
         cam.nearClipPlane = .05f;
         cam.farClipPlane = 24f;
         cam.depth = -20;
+        cam.cullingMask = 1 << PreviewLayer;
         cam.targetTexture = target;
+        previewCameras.Add(cam);
 
         var urp = cam.GetUniversalAdditionalCameraData();
         urp.renderShadows = false;
         urp.antialiasing = AntialiasingMode.None;
 
+        SetLayerRecursively(booth.transform, PreviewLayer);
+        IsolateFromMainSceneLightsAndCameras();
+
         return pivot;
+    }
+
+    static void SetLayerRecursively(Transform root, int layer)
+    {
+        root.gameObject.layer = layer;
+        for (int i = 0; i < root.childCount; i++)
+            SetLayerRecursively(root.GetChild(i), layer);
+    }
+
+    void IsolateFromMainSceneLightsAndCameras()
+    {
+        if (!Application.isPlaying) return;
+        int mask = ~(1 << PreviewLayer);
+        foreach (var l in FindObjectsByType<Light>())
+        {
+            if (l != null && (studioRoot == null || !l.transform.IsChildOf(studioRoot.transform)))
+                l.cullingMask &= mask;
+        }
+        foreach (var c in FindObjectsByType<Camera>())
+        {
+            if (c != null && (studioRoot == null || !c.transform.IsChildOf(studioRoot.transform)))
+                c.cullingMask &= mask;
+        }
     }
 
     static void AddPointLight(Transform parent, string name, Vector3 localPos, Color color, float intensity, float range)
@@ -138,10 +168,15 @@ public sealed class CharacterPreviewStudio : MonoBehaviour
         l.color = color;
         l.intensity = intensity;
         l.range = range;
+        l.cullingMask = 1 << PreviewLayer;
         l.shadows = LightShadows.None;
     }
 
     public void SetHovered(CharacterKind? kind) => hoveredKind = kind;
+    public void ClearHovered(CharacterKind kind)
+    {
+        if (hoveredKind == kind) hoveredKind = null;
+    }
 
     public void SetActive(bool visible)
     {
@@ -168,26 +203,36 @@ public sealed class CharacterPreviewStudio : MonoBehaviour
 
     void OnDestroy()
     {
+        foreach (var cam in previewCameras)
+        {
+            if (cam != null)
+            {
+                cam.enabled = false;
+                cam.targetTexture = null;
+            }
+        }
+        previewCameras.Clear();
+        if (studioRoot != null)
+        {
+            studioRoot.SetActive(false);
+            DataFiles.SafeDestroy(studioRoot);
+            studioRoot = null;
+        }
         if (technyongRt != null)
         {
             technyongRt.Release();
-            Destroy(technyongRt);
+            DataFiles.SafeDestroy(technyongRt);
             technyongRt = null;
         }
         if (humanRt != null)
         {
             humanRt.Release();
-            Destroy(humanRt);
+            DataFiles.SafeDestroy(humanRt);
             humanRt = null;
         }
         foreach (var asset in ownedAssets)
-            if (asset != null) Destroy(asset);
+            DataFiles.SafeDestroy(asset);
         ownedAssets.Clear();
-        if (studioRoot != null)
-        {
-            Destroy(studioRoot);
-            studioRoot = null;
-        }
     }
 }
 
@@ -195,7 +240,31 @@ public sealed class CharacterPreviewStudio : MonoBehaviour
 public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler, IPointerExitHandler, IPointerClickHandler
 {
     static Sprite glowOrbSprite;
-    static Sprite GlowOrbSprite => glowOrbSprite != null ? glowOrbSprite : (glowOrbSprite = CreateSoftGlowSprite(64));
+    static Texture2D glowOrbTexture;
+    static bool glowOrbCleanupRegistered;
+    static Sprite GlowOrbSprite
+    {
+        get
+        {
+            if (!glowOrbCleanupRegistered)
+            {
+                glowOrbCleanupRegistered = true;
+                Application.quitting += DisposeGlowOrbSprite;
+#if UNITY_EDITOR
+                UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += DisposeGlowOrbSprite;
+#endif
+            }
+            return glowOrbSprite != null ? glowOrbSprite : (glowOrbSprite = CreateSoftGlowSprite(64));
+        }
+    }
+
+    static void DisposeGlowOrbSprite()
+    {
+        DataFiles.SafeDestroy(glowOrbSprite);
+        DataFiles.SafeDestroy(glowOrbTexture);
+        glowOrbSprite = null;
+        glowOrbTexture = null;
+    }
 
     CharacterKind kind;
     CharacterPreviewStudio studio;
@@ -204,6 +273,7 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
     Text labelText;
     Func<bool> canStartSelect;
     Action onSelectionStarted;
+    Action onSelectionCancelled;
     Action<CharacterKind> onSelectionFinished;
 
     bool hovered, selecting;
@@ -216,7 +286,8 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
 
     public void Initialize(CharacterKind kind, CharacterPreviewStudio studio, Image cardBg,
         Image glowBorder, Image flashOverlay, Text labelText,
-        Func<bool> canStartSelect, Action onSelectionStarted, Action<CharacterKind> onSelectionFinished)
+        Func<bool> canStartSelect, Action onSelectionStarted, Action<CharacterKind> onSelectionFinished,
+        Action onSelectionCancelled = null)
     {
         this.kind = kind;
         this.studio = studio;
@@ -226,6 +297,7 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
         this.labelText = labelText;
         this.canStartSelect = canStartSelect;
         this.onSelectionStarted = onSelectionStarted;
+        this.onSelectionCancelled = onSelectionCancelled;
         this.onSelectionFinished = onSelectionFinished;
 
         cardRect = (RectTransform)transform;
@@ -233,6 +305,9 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
         hoverBg = new Color(.176f, .198f, .235f, 1f);
         normalLabelColor = UiKit.Ink;
 
+        // 재초기화 시 이전 광원 오브젝트를 정리해 중복 생성을 방지한다.
+        if (shimmerOrbA != null) DataFiles.SafeDestroy(shimmerOrbA.gameObject);
+        if (shimmerOrbB != null) DataFiles.SafeDestroy(shimmerOrbB.gameObject);
         // 테두리를 따라 부드럽게 흐르는 2개의 대칭 하이라이트 글로우 광원
         shimmerOrbA = CreateBorderOrb(cardRect, "ShimmerOrbA", out orbARect);
         shimmerOrbB = CreateBorderOrb(cardRect, "ShimmerOrbB", out orbBRect);
@@ -276,6 +351,7 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
         }
         tex.SetPixels32(pixels);
         tex.Apply(false, true);
+        glowOrbTexture = tex;
         var sp = Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(.5f, .5f), 100f);
         sp.hideFlags = HideFlags.HideAndDontSave;
         return sp;
@@ -283,8 +359,10 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
 
     public void ResetVisuals()
     {
+        bool wasSelecting = selecting;
         StopAllCoroutines();
         hovered = selecting = false;
+        if (wasSelecting) onSelectionCancelled?.Invoke();
         hoverBlend = shimmerTime = 0f;
         if (cardRect != null) cardRect.localScale = Vector3.one;
         if (cardBg != null) cardBg.color = normalBg;
@@ -299,8 +377,10 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
 
     void OnDisable()
     {
-        if (hovered) studio?.SetHovered(null);
+        bool wasSelecting = selecting;
+        if (hovered) studio?.ClearHovered(kind);
         hovered = selecting = false;
+        if (wasSelecting) onSelectionCancelled?.Invoke();
     }
 
     public void OnPointerEnter(PointerEventData eventData)
@@ -313,7 +393,7 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
     public void OnPointerExit(PointerEventData eventData)
     {
         hovered = false;
-        if (!selecting) studio?.SetHovered(null);
+        if (!selecting) studio?.ClearHovered(kind);
     }
 
     public void OnPointerClick(PointerEventData eventData)
@@ -324,7 +404,7 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
 
     public void TriggerSelect()
     {
-        if (selecting || (canStartSelect != null && !canStartSelect())) return;
+        if (!isActiveAndEnabled || selecting || (canStartSelect != null && !canStartSelect())) return;
         selecting = true;
         onSelectionStarted?.Invoke();
         StartCoroutine(PlaySelectRoutine());
@@ -359,11 +439,14 @@ public sealed class CharacterSelectCardFx : MonoBehaviour, IPointerEnterHandler,
                 flashOverlay.color = new Color(.78f, .90f, 1f, flashAlpha);
             }
             if (cardBg != null) cardBg.color = Color.Lerp(hoverBg, new Color(.22f, .28f, .36f, 1f), 1f - t * .4f);
+            float orbFade = (1f - t) * .45f;
+            if (shimmerOrbA != null) shimmerOrbA.color = new Color(.70f, .88f, 1f, Mathf.Min(shimmerOrbA.color.a, orbFade));
+            if (shimmerOrbB != null) shimmerOrbB.color = new Color(.70f, .88f, 1f, Mathf.Min(shimmerOrbB.color.a, orbFade));
             yield return null;
         }
 
         selecting = false;
-        studio?.SetHovered(null);
+        studio?.ClearHovered(kind);
         onSelectionFinished?.Invoke(kind);
     }
 
